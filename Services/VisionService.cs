@@ -317,14 +317,16 @@ namespace VisionInspection.Services
                 // 若工具报错已是 NG，直接保留，不再被后续逻辑覆盖
                 bool alreadyFailed = result.ErrorMessages != null && result.ErrorMessages.Count > 0;
 
-                // 判断结果：检查是否有工具输出 "Result" 或 "Pass" 变量
+                // 判断结果：检查是否有输出变量 "Accept" 或 "Result"（VPP 输出端子）
                 if (!alreadyFailed)
                 {
-                    if (result.Variables.TryGetValue("Accept", out var acceptObj))
+                    if (result.Variables.TryGetValue("O.Accept", out var acceptObj)
+                        || result.Variables.TryGetValue("I.Accept", out acceptObj))
                     {
                         result.Verdict = Convert.ToBoolean(acceptObj) ? InspectionVerdict.OK : InspectionVerdict.NG;
                     }
-                    else if (result.Variables.TryGetValue("Result", out var resultObj))
+                    else if (result.Variables.TryGetValue("O.Result", out var resultObj)
+                        || result.Variables.TryGetValue("I.Result", out resultObj))
                     {
                         string rs = resultObj?.ToString() ?? "";
                         result.Verdict = (rs == "1" || rs.Equals("OK", StringComparison.OrdinalIgnoreCase) || rs.Equals("True", StringComparison.OrdinalIgnoreCase))
