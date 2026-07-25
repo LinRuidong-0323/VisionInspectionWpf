@@ -48,24 +48,28 @@ namespace VisionInspection.Views
             }
         }
 
-        public static void SaveResultImage(ICogImage image, string verdict, string fileName)
+        public static void SaveResultImage(ICogImage image, string verdict, string fileName,
+            string saveDir = null, string format = "png")
         {
             if (image == null) return;
 
             var capturedImage = image;
             var capturedVerdict = verdict;
             var capturedFileName = fileName;
+            var capturedDir = saveDir;
+            var capturedFormat = format ?? "png";
 
             System.Threading.Tasks.Task.Run(() =>
             {
                 try
                 {
-                    string imageDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ResultImages");
+                    string imageDir = capturedDir ??
+                        Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ResultImages");
                     Directory.CreateDirectory(imageDir);
                     string time = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
                     string safeName = Path.GetFileNameWithoutExtension(capturedFileName ?? "unknown");
                     string savePath = Path.Combine(imageDir,
-                        string.Format("{0}_{1}_{2}.png", time, capturedVerdict, safeName));
+                        string.Format("{0}_{1}_{2}.{3}", time, capturedVerdict, safeName, capturedFormat));
 
                     var imgFile = new Cognex.VisionPro.ImageFile.CogImageFileTool();
                     imgFile.Operator.Open(savePath, Cognex.VisionPro.ImageFile.CogImageFileModeConstants.Write);

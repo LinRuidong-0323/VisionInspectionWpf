@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace VisionInspection.Models
 {
@@ -10,14 +11,23 @@ namespace VisionInspection.Models
         /// <summary>当前运行模式</summary>
         public RunMode RunMode { get; set; } = RunMode.Offline;
 
+        /// <summary>当前检测模式（新增工位的默认模式，VisionPro / YOLO / Hybrid）</summary>
+        public DetectionMode DetectionMode { get; set; } = DetectionMode.Yolo;
+
         /// <summary>当前配方名称</summary>
         public string CurrentRecipe { get; set; } = "Default";
 
-        /// <summary>是否启用检测效果图保存</summary>
+        /// <summary>是否启用在线模式检测效果图保存</summary>
         public bool ImageSaveEnabled { get; set; } = false;
+
+        /// <summary>是否启用离线模式检测效果图存储（默认关闭）</summary>
+        public bool OfflineResultImageEnabled { get; set; } = false;
 
         /// <summary>检测效果图保存条件：All / OK / NG</summary>
         public string ImageSaveCondition { get; set; } = "All";
+
+        /// <summary>检测效果图保存格式：bmp / png / jpg</summary>
+        public string ResultImageFormat { get; set; } = "png";
 
         /// <summary>检测效果图保留天数（0=不自动清理）</summary>
         public int ImageRetentionDays { get; set; } = 30;
@@ -63,5 +73,27 @@ namespace VisionInspection.Models
 
         /// <summary>相机自动重连最大次数</summary>
         public int CameraReconnectMaxRetries { get; set; } = 3;
+
+        /// <summary>Modbus 通讯配置</summary>
+        public ModbusConfig Modbus { get; set; } = new ModbusConfig();
+
+        /// <summary>相机配置</summary>
+        public CameraConfig CameraConfig { get; set; } = new CameraConfig();
+
+        /// <summary>FTP 上传配置</summary>
+        public FtpConfig FtpConfig { get; set; } = new FtpConfig();
+
+        /// <summary>光源控制器配置</summary>
+        public LightConfig LightConfig { get; set; } = new LightConfig();
+
+        /// <summary>工位配置列表（多工位支持）</summary>
+        public System.Collections.Generic.List<StationConfig> Stations { get; set; }
+            = new System.Collections.Generic.List<StationConfig>();
+
+        /// <summary>工位网格列数（0=自动按工位数排列）</summary>
+        public int StationLayoutColumns { get; set; } = 0;
+
+        /// <summary>上次计数器清零日期（yyyy-MM-dd），防止同日重复清零</summary>
+        public string LastCounterResetDate { get; set; } = "";
     }
 }

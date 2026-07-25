@@ -1,0 +1,89 @@
+<Window x:Class="VisionInspection.Views.FtpWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="FTP 上传配置" Height="420" Width="500"
+        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
+        WindowStyle="ToolWindow">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- 服务器设置 -->
+        <GroupBox Grid.Row="0" Header="FTP 服务器" Padding="8" Margin="0,0,0,8">
+            <StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="地址:" Width="50" VerticalAlignment="Center"/>
+                    <TextBox Name="TxtServer" Width="280" Text="ftp://192.168.1.1"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="端口:" Width="50" VerticalAlignment="Center"/>
+                    <TextBox Name="TxtPort" Width="80" Text="21" TextAlignment="Center"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="用户名:" Width="50" VerticalAlignment="Center"/>
+                    <TextBox Name="TxtUsername" Width="160" Text="admin"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="密码:" Width="50" VerticalAlignment="Center"/>
+                    <PasswordBox Name="TxtPassword" Width="160"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="远程路径:" Width="50" VerticalAlignment="Center"/>
+                    <TextBox Name="TxtRemotePath" Width="280" Text="/VisionResults/"/>
+                </StackPanel>
+            </StackPanel>
+        </GroupBox>
+
+        <!-- 上传选项 -->
+        <GroupBox Grid.Row="1" Header="上传选项" Padding="8" Margin="0,0,0,8">
+            <StackPanel>
+                <CheckBox Name="ChkPassive" Content="使用被动模式 (Passive)" Margin="0,3" IsChecked="True" FontSize="12"/>
+                <CheckBox Name="ChkSsl" Content="使用 SSL 加密" Margin="0,3" FontSize="12"/>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="超时:" Width="45" VerticalAlignment="Center"/>
+                    <TextBox Name="TxtTimeout" Width="60" Text="30" TextAlignment="Center"/>
+                    <TextBlock Text="秒" VerticalAlignment="Center" Margin="2,0,0,0"/>
+                </StackPanel>
+            </StackPanel>
+        </GroupBox>
+
+        <!-- 自动上传 -->
+        <GroupBox Grid.Row="2" Header="自动上传" Padding="8" Margin="0,0,0,8">
+            <StackPanel>
+                <CheckBox Name="ChkAutoUpload" Content="启用自动上传" Margin="0,3" FontSize="12"/>
+                <StackPanel Orientation="Horizontal" Margin="0,4">
+                    <TextBlock Text="上传条件:" Width="60" VerticalAlignment="Center"/>
+                    <ComboBox Name="CmbCondition" Width="80" SelectedIndex="0">
+                        <ComboBoxItem Content="全部" Tag="All"/>
+                        <ComboBoxItem Content="仅OK" Tag="OK"/>
+                        <ComboBoxItem Content="仅NG" Tag="NG"/>
+                    </ComboBox>
+                </StackPanel>
+            </StackPanel>
+        </GroupBox>
+
+        <!-- 测试连接 -->
+        <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,6">
+            <Button Content="测试连接" Width="90" Height="28" Click="BtnTestConnection_Click"
+                    FontSize="12"/>
+            <TextBlock Name="TxtTestResult" Text="" Margin="12,0,0,0" VerticalAlignment="Center"
+                       FontSize="11" Foreground="Gray"/>
+        </StackPanel>
+
+        <!-- 底部按钮 -->
+        <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
+            <Button Content="保存" Width="70" Height="30" Click="BtnSave_Click"
+                    Background="#28a745" Foreground="White" FontSize="13"/>
+            <Button Content="取消" Width="70" Height="30" Click="BtnCancel_Click" Margin="10,0,0,0"
+                    FontSize="13"/>
+        </StackPanel>
+    </Grid>
+</Window>

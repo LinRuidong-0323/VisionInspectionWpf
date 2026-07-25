@@ -46,9 +46,33 @@ namespace VisionInspection.Services
 
             _logService?.Info(LogCategory.JOB, "System", "已从内嵌模板创建默认作业");
 
-            // 初始化编辑器
+            EnsureInputImageTerminal();
             InitializeEditor();
             OnJobChanged?.Invoke();
+        }
+
+        /// <summary>确保 CogToolBlock 有 ICogImage 输入端子（如不存在则添加）</summary>
+        private void EnsureInputImageTerminal()
+        {
+            if (_toolBlock == null) return;
+            try
+            {
+                // 检查是否已有 ICogImage 类型的输入端子
+                foreach (CogToolBlockTerminal terminal in _toolBlock.Inputs)
+                {
+                    if (terminal.ValueType == typeof(ICogImage))
+                        return; // 已存在，跳过
+                }
+
+                var inputTerminal = new CogToolBlockTerminal("InputImage", typeof(ICogImage));
+                _toolBlock.Inputs.Add(inputTerminal);
+                _logService?.Info(LogCategory.JOB, "System", "已添加 ICogImage 输入端子: InputImage");
+            }
+            catch (Exception ex)
+            {
+                _logService?.Warn(LogCategory.JOB, "System",
+                    string.Format("添加输入端子失败: {0}", ex.Message));
+            }
         }
 
         public bool LoadJob(string filePath)
@@ -111,14 +135,16 @@ namespace VisionInspection.Services
 
             try
             {
-                // 安全检查：如果磁盘已有文件，且当前 ToolBlock 是空的（0个工具），拒绝覆盖并警告
+                // 安全检查：如果磁盘已有有效文件（>100 bytes），且当前 ToolBlock 无工具无输入端子，拒绝覆盖
                 if (File.Exists(_currentJobPath))
                 {
                     long diskSize = new FileInfo(_currentJobPath).Length;
-                    if (_toolBlock != null && _toolBlock.Tools != null && _toolBlock.Tools.Count == 0)
+                    bool hasNoTools = _toolBlock?.Tools?.Count == 0;
+                    bool hasNoInputs = _toolBlock?.Inputs?.Count == 0;
+                    if (diskSize > 100 && hasNoTools && hasNoInputs)
                     {
                         _logService?.Error(LogCategory.JOB, "System",
-                            string.Format("[JOB] 拒绝保存：当前 ToolBlock 无工具，磁盘文件 {0} bytes 未被覆盖。请检查作业是否正确加载。", diskSize));
+                            string.Format("[JOB] 拒绝保存：当前 ToolBlock 无工具且无输入端子，磁盘文件 {0} bytes 未被覆盖。", diskSize));
                         return false;
                     }
                     // 保存前自动备份（保留最近 5 个历史版本）
@@ -399,6 +425,37 @@ namespace VisionInspection.Services
         }
 
         /// <summary>
+        /// 从编辑器取回最新的 ToolBlock（修复编辑器保存 Bug）
+        /// 优先使用显式传入的 editedBlock（来自 ToolBlockEditorForm._editor.Subject），
+        /// 因为 ToolBlockEditorForm 使用的是独立的编辑器实例，而非 VisionService 内部的 _toolBlockEditor
+        /// </summary>
+        public void SyncFromEditor(CogToolBlock editedBlock = null)
+        {
+            if (editedBlock != null)
+            {
+                if (editedBlock != _toolBlock)
+                {
+                    _logService?.Info(LogCategory.JOB, "System",
+                        "[JOB] 从编辑器表单同步 ToolBlock");
+                    _toolBlock = editedBlock;
+                }
+                return;
+            }
+
+            // 回退：从内部编辑器同步
+            if (_toolBlockEditor != null && !_toolBlockEditor.IsDisposed)
+            {
+                var editorSubject = _toolBlockEditor.Subject as CogToolBlock;
+                if (editorSubject != null && editorSubject != _toolBlock)
+                {
+                    _logService?.Info(LogCategory.JOB, "System",
+                        "[JOB] 检测到内部编辑器 Subject 与 _toolBlock 不同，同步中...");
+                    _toolBlock = editorSubject;
+                }
+            }
+        }
+
+        /// <summary>
         /// 获取最后一次运行的图形记录（含 overlay 叠加图形）
         /// </summary>
         public ICogRecord GetLastRunRecord()
@@ -451,6 +508,7 @@ namespace VisionInspection.Services
                 _toolBlock = new CogToolBlock();
                 _toolBlock.Name = Path.GetFileNameWithoutExtension(vppFilePath);
                 _currentJobPath = vppFilePath;
+                EnsureInputImageTerminal();
                 OnJobChanged?.Invoke();
                 return;
             }
@@ -465,9 +523,43 @@ namespace VisionInspection.Services
             string dir = Path.GetDirectoryName(vppFilePath);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
+            EnsureInputImageTerminal();
             InitializeEditor();
             SaveJob();
             OnJobChanged?.Invoke();
+        }
+
+        /// <summary>
+        /// 创建标定专用 VPP（CalibJob.vpp）
+        /// 预置 InputImage 输入端子 + X/Y/R 输出端子
+        /// </summary>
+        public static bool CreateCalibJob(string filePath)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(filePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+
+                var toolBlock = new CogToolBlock();
+                toolBlock.Name = "CalibJob";
+
+                // 输入端子：图像
+                toolBlock.Inputs.Add(new CogToolBlockTerminal("InputImage", typeof(ICogImage)));
+
+                // 输出端子：X, Y, R（特征点坐标）
+                toolBlock.Outputs.Add(new CogToolBlockTerminal("X", typeof(double)));
+                toolBlock.Outputs.Add(new CogToolBlockTerminal("Y", typeof(double)));
+                toolBlock.Outputs.Add(new CogToolBlockTerminal("R", typeof(double)));
+
+                CogSerializer.SaveObjectToFile(toolBlock, filePath);
+                toolBlock.Dispose();
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void Dispose()

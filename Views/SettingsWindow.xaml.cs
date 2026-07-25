@@ -39,11 +39,20 @@ namespace VisionInspection.Views
                 case "NG": CmbImageCondition.SelectedIndex = 2; break;
                 default: CmbImageCondition.SelectedIndex = 0; break;
             }
+            switch (_settings.ResultImageFormat)
+            {
+                case "bmp": CmbResultFormat.SelectedIndex = 0; break;
+                case "jpg": CmbResultFormat.SelectedIndex = 2; break;
+                default: CmbResultFormat.SelectedIndex = 1; break; // png
+            }
             TxtImageRetention.Text = _settings.ImageRetentionDays.ToString();
             if (!string.IsNullOrEmpty(_settings.LastImageCleanupDate))
                 LblImageLastClean.Text = "上次清理：" + _settings.LastImageCleanupDate;
             else
                 LblImageLastClean.Text = "尚未执行过自动清理";
+
+            // 离线模式
+            ChkOfflineResult.IsChecked = _settings.OfflineResultImageEnabled;
 
             // 日志
             TxtLogRetention.Text = _settings.LogRetentionDays.ToString();
@@ -98,7 +107,16 @@ namespace VisionInspection.Views
                 _settings.ImageSaveCondition = "NG";
             else
                 _settings.ImageSaveCondition = "All";
+            if (CmbResultFormat.SelectedIndex == 0)
+                _settings.ResultImageFormat = "bmp";
+            else if (CmbResultFormat.SelectedIndex == 2)
+                _settings.ResultImageFormat = "jpg";
+            else
+                _settings.ResultImageFormat = "png";
             _settings.ImageRetentionDays = imageDays;
+
+            // 保存离线模式设置
+            _settings.OfflineResultImageEnabled = ChkOfflineResult.IsChecked == true;
 
             // 保存日志设置
             _settings.LogRetentionDays = logDays;

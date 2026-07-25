@@ -4,97 +4,207 @@ using System.IO.Ports;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using VisionInspection.Models;
+using VisionInspection.Services;
 using VisionInspection.Utils;
 
 namespace VisionInspection.Views
 {
     public partial class SerialWindow : Window
     {
-        private SerialPort _serialPort;
+        private ICommunicationService _commService;
         private ObservableCollection<CommLogRow> _rows = new ObservableCollection<CommLogRow>();
 
-        public SerialWindow()
+        public Func<string, int, Parity, int, StopBits, string, ICommunicationService> ReconfigureAndStart { get; set; }
+        public Action StopService { get; set; }
+
+        public SerialWindow(ICommunicationService commService, SerialConfig currentConfig)
         {
             InitializeComponent();
             GridLog.ItemsSource = _rows;
             RefreshPorts();
+            LoadConfig(currentConfig);
+            BindCommService(commService);
         }
 
         private void RefreshPorts()
         {
+            string selected = CmbPort.SelectedItem as string;
             CmbPort.Items.Clear();
             foreach (string name in SerialPort.GetPortNames())
                 CmbPort.Items.Add(name);
-            if (CmbPort.Items.Count > 0) CmbPort.SelectedIndex = 0;
+            if (CmbPort.Items.Count > 0)
+            {
+                if (selected != null && CmbPort.Items.Contains(selected))
+                    CmbPort.SelectedItem = selected;
+                else
+                    CmbPort.SelectedIndex = 0;
+            }
         }
 
-        private void BtnRefresh_Click(object s, RoutedEventArgs e) => RefreshPorts();
-
-        private void BtnOpen_Click(object s, RoutedEventArgs e)
+        private void LoadConfig(SerialConfig cfg)
         {
-            if (_serialPort != null && _serialPort.IsOpen) return;
+            if (cfg == null) return;
+            // Set port if available
+            for (int i = 0; i < CmbPort.Items.Count; i++)
+            {
+                if ((CmbPort.Items[i] as string) == cfg.PortName)
+                {
+                    CmbPort.SelectedIndex = i;
+                    break;
+                }
+            }
+            // BaudRate
+            for (int i = 0; i < CmbBaud.Items.Count; i++)
+            {
+                if ((CmbBaud.Items[i] as ComboBoxItem)?.Content?.ToString() == cfg.BaudRate.ToString())
+                {
+                    CmbBaud.SelectedIndex = i;
+                    break;
+                }
+            }
+            // DataBits
+            for (int i = 0; i < CmbDataBits.Items.Count; i++)
+            {
+                if ((CmbDataBits.Items[i] as ComboBoxItem)?.Content?.ToString() == cfg.DataBits.ToString())
+                {
+                    CmbDataBits.SelectedIndex = i;
+                    break;
+                }
+            }
+            // StopBits
+            CmbStopBits.SelectedIndex = GetStopBitsIndex(cfg.StopBits);
+            // Parity
+            CmbParity.SelectedIndex = GetParityIndex(cfg.Parity);
+            // Encoding
+            CmbEncoding.SelectedIndex = 0;
+            // Advanced
+            TxtStartDelim.Text = cfg.StartDelimiter ?? "";
+            TxtEndDelim.Text = cfg.EndDelimiter ?? "";
+            TxtSeparator.Text = cfg.Separator ?? "";
+        }
+
+        private int GetStopBitsIndex(StopBits sb)
+        {
+            switch (sb)
+            {
+                case StopBits.OnePointFive: return 1;
+                case StopBits.Two: return 2;
+                default: return 0;
+            }
+        }
+
+        private int GetParityIndex(Parity p)
+        {
+            switch (p)
+            {
+                case Parity.Odd: return 1;
+                case Parity.Even: return 2;
+                default: return 0;
+            }
+        }
+
+        public void BindCommService(ICommunicationService service)
+        {
+            if (_commService != null)
+            {
+                _commService.OnDataReceived -= OnData;
+                _commService.OnDataSent -= OnData;
+                _commService.OnStatusChanged -= OnStatus;
+                _commService.OnError -= OnError;
+            }
+            _commService = service;
+            if (_commService != null)
+            {
+                _commService.OnDataReceived += OnData;
+                _commService.OnDataSent += OnData;
+                _commService.OnStatusChanged += OnStatus;
+                _commService.OnError += OnError;
+                UpdateButtons(_commService.IsRunning);
+            }
+        }
+
+        private void OnData(string source, byte[] data)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                string hex = ByteFormatHelper.BytesToHexString(data);
+                string ascii = ByteFormatHelper.BytesToReadableAscii(data);
+                _rows.Insert(0, new CommLogRow
+                {
+                    Time = DateTime.Now.ToString("HH:mm:ss.fff"),
+                    Direction = (source == "SEND" ? "SEND" : "RECV"),
+                    Hex = hex,
+                    Ascii = ascii
+                });
+                while (_rows.Count > 1000) _rows.RemoveAt(_rows.Count - 1);
+                TxtDetail.AppendText(
+                    "[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] " +
+                    (source == "SEND" ? "SEND" : "RECV") + ": " + hex + "\n");
+                TxtDetail.ScrollToEnd();
+            }));
+        }
+
+        private void OnStatus(bool running)
+        {
+            Dispatcher.BeginInvoke(new Action(() => UpdateButtons(running)));
+        }
+
+        private void OnError(string msg)
+        {
+            Dispatcher.BeginInvoke(new Action(() =>
+            {
+                TxtDetail.AppendText("[" + DateTime.Now.ToString("HH:mm:ss.fff") + "] ERROR: " + msg + "\n");
+                TxtDetail.ScrollToEnd();
+            }));
+        }
+
+        private void UpdateButtons(bool running)
+        {
+            BtnStart.IsEnabled = !running;
+            BtnStop.IsEnabled = running;
+        }
+
+        private void BtnRefresh_Click(object s, RoutedEventArgs e)
+        {
+            RefreshPorts();
+        }
+
+        private void BtnStart_Click(object s, RoutedEventArgs e)
+        {
             if (CmbPort.SelectedItem == null) return;
 
-            try
-            {
-                _serialPort = new SerialPort(
-                    CmbPort.SelectedItem.ToString(),
-                    int.Parse((CmbBaud.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "9600"),
-                    GetParity(),
-                    int.Parse((CmbDataBits.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "8"),
-                    GetStopBits());
-                _serialPort.DataReceived += OnDataReceived;
-                _serialPort.Open();
+            string portName = CmbPort.SelectedItem.ToString();
+            int.TryParse((CmbBaud.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "115200", out int baud);
+            int.TryParse((CmbDataBits.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "8", out int dataBits);
+            Parity parity = GetSelectedParity();
+            StopBits stopBits = GetSelectedStopBits();
+            string encoding = (CmbEncoding.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "ASCII";
 
-                BtnOpen.IsEnabled = false;
-                BtnClose.IsEnabled = true;
-                AddLog("INFO", "串口已打开: " + CmbPort.SelectedItem);
-            }
-            catch (Exception ex)
+            StopService?.Invoke();
+
+            if (ReconfigureAndStart != null)
             {
-                AddLog("ERROR", "打开失败: " + ex.Message);
+                var svc = ReconfigureAndStart(portName, baud, parity, dataBits, stopBits, encoding);
+                if (svc != null)
+                {
+                    BindCommService(svc);
+                    svc.Start();
+                }
             }
         }
 
-        private void BtnClose_Click(object s, RoutedEventArgs e)
+        private void BtnStop_Click(object s, RoutedEventArgs e)
         {
-            if (_serialPort != null && _serialPort.IsOpen)
-            {
-                _serialPort.Close();
-                _serialPort.Dispose();
-                _serialPort = null;
-            }
-            BtnOpen.IsEnabled = true;
-            BtnClose.IsEnabled = false;
-            AddLog("INFO", "串口已关闭");
-        }
-
-        private void OnDataReceived(object sender, SerialDataReceivedEventArgs e)
-        {
-            if (_serialPort == null || !_serialPort.IsOpen) return;
-            try
-            {
-                byte[] buffer = new byte[_serialPort.BytesToRead];
-                _serialPort.Read(buffer, 0, buffer.Length);
-                Dispatcher.BeginInvoke(new Action(() => AddRow("RECV", buffer)));
-            }
-            catch { }
+            _commService?.Stop();
         }
 
         private void BtnSend_Click(object s, RoutedEventArgs e)
         {
-            if (_serialPort == null || !_serialPort.IsOpen) return;
-            if (string.IsNullOrEmpty(TxtSend.Text)) return;
-            try
+            if (!string.IsNullOrEmpty(TxtSend.Text))
             {
-                byte[] data = System.Text.Encoding.ASCII.GetBytes(TxtSend.Text);
-                _serialPort.Write(data, 0, data.Length);
-                AddRow("SEND", data);
+                _commService?.Send(TxtSend.Text);
                 TxtSend.Clear();
-            }
-            catch (Exception ex)
-            {
-                AddLog("ERROR", "发送失败: " + ex.Message);
             }
         }
 
@@ -103,36 +213,31 @@ namespace VisionInspection.Views
             if (e.Key == Key.Enter) BtnSend_Click(s, null);
         }
 
+        private void BtnAdvanced_Click(object s, RoutedEventArgs e)
+        {
+            PanelAdvanced.Visibility = PanelAdvanced.Visibility == Visibility.Visible
+                ? Visibility.Collapsed : Visibility.Visible;
+            BtnAdvanced.Content = PanelAdvanced.Visibility == Visibility.Visible ? "▾ 高级" : "▸ 高级";
+        }
+
         private void BtnClear_Click(object s, RoutedEventArgs e)
         {
             _rows.Clear();
             TxtDetail.Clear();
         }
 
-        private void AddRow(string direction, byte[] data)
+        private void Window_Closed(object s, EventArgs e)
         {
-            string hex = ByteFormatHelper.BytesToHexString(data);
-            string ascii = ByteFormatHelper.BytesToReadableAscii(data);
-            _rows.Insert(0, new CommLogRow
+            if (_commService != null)
             {
-                Time = DateTime.Now.ToString("HH:mm:ss.fff"),
-                Direction = direction,
-                Hex = hex,
-                Ascii = ascii
-            });
-            while (_rows.Count > 500) _rows.RemoveAt(_rows.Count - 1);
-            TxtDetail.AppendText(string.Format("[{0:HH:mm:ss.fff}] {1}: {2}\n",
-                DateTime.Now, direction, hex));
-            TxtDetail.ScrollToEnd();
+                _commService.OnDataReceived -= OnData;
+                _commService.OnDataSent -= OnData;
+                _commService.OnStatusChanged -= OnStatus;
+                _commService.OnError -= OnError;
+            }
         }
 
-        private void AddLog(string level, string msg)
-        {
-            byte[] data = System.Text.Encoding.UTF8.GetBytes(string.Format("[{0}] {1}", level, msg));
-            AddRow(level, data);
-        }
-
-        private Parity GetParity()
+        private Parity GetSelectedParity()
         {
             var content = (CmbParity.SelectedItem as ComboBoxItem)?.Content?.ToString();
             if (content == "Odd") return Parity.Odd;
@@ -140,21 +245,12 @@ namespace VisionInspection.Views
             return Parity.None;
         }
 
-        private StopBits GetStopBits()
+        private StopBits GetSelectedStopBits()
         {
             var content = (CmbStopBits.SelectedItem as ComboBoxItem)?.Content?.ToString();
             if (content == "1.5") return StopBits.OnePointFive;
             if (content == "2") return StopBits.Two;
             return StopBits.One;
-        }
-
-        private void Window_Closed(object sender, EventArgs e)
-        {
-            if (_serialPort != null && _serialPort.IsOpen)
-            {
-                _serialPort.Close();
-                _serialPort.Dispose();
-            }
         }
     }
 }

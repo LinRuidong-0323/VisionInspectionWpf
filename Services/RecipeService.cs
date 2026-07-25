@@ -8,8 +8,8 @@ namespace VisionInspection.Services
 {
     /// <summary>
     /// 配方管理服务
-    /// 配方 = Recipe 文件夹下的子文件夹，每个文件夹包含 VPP 作业等
-    /// 结构：Recipe\1\xxx.vpp, Recipe\2\xxx.vpp ...
+    /// 配方 = Recipe 文件夹下的子文件夹
+    /// 结构：Recipe\配方名\工位名\*.vpp + *.onnx（按扩展名索引，多个同名后缀选最新日期）
     /// </summary>
     public class RecipeService
     {
@@ -48,19 +48,25 @@ namespace VisionInspection.Services
             // 确保配方根目录存在
             Directory.CreateDirectory(_recipeRoot);
 
-            // 自动选择初始配方
-            var existingRecipes = Directory.GetDirectories(_recipeRoot);
-            if (existingRecipes.Length > 0)
+            // 迁移提示：如果旧 Recipes 目录仍存在
+            string oldRoot = Path.Combine(basePath, "Recipes");
+            if (Directory.Exists(oldRoot))
             {
-                // 有已有配方 → 用第一个（后面 RestoreFromSettings 会覆盖）
-                _currentRecipeName = Path.GetFileName(existingRecipes[0]);
+                _logService?.Info(LogCategory.RECIPE, "System",
+                    "[RECIPE] 检测到旧 Recipes 目录，已不再使用");
             }
-            else
+
+            // 自动选择初始配方（"配方1" 必须存在，不存在则自动创建）
+            string defaultRecipe = "配方1";
+            string defaultPath = Path.Combine(_recipeRoot, defaultRecipe);
+            if (!Directory.Exists(defaultPath))
             {
-                // 完全无配方 → 创建默认 "1"
-                CreateRecipe("1");
-                _currentRecipeName = "1";
+                // "配方1" 不存在 → 创建
+                CreateRecipe(defaultRecipe);
+                _logService?.Info(LogCategory.RECIPE, "System",
+                    "[RECIPE] 默认配方 '配方1' 不存在，已自动创建");
             }
+            _currentRecipeName = defaultRecipe;
         }
 
         /// <summary>
@@ -84,10 +90,10 @@ namespace VisionInspection.Services
             }
             else
             {
-                // 完全没有任何配方 → 创建默认 "1"
-                CreateRecipe("1");
-                _currentRecipeName = "1";
-                _logService?.Warn(LogCategory.RECIPE, "System", "[RECIPE] 无可用配方，已创建默认配方 '1'");
+                // 完全没有任何配方 → 创建默认 "配方1"
+                CreateRecipe("配方1");
+                _currentRecipeName = "配方1";
+                _logService?.Warn(LogCategory.RECIPE, "System", "[RECIPE] 无可用配方，已创建默认配方 '配方1'");
             }
         }
 
@@ -228,7 +234,7 @@ namespace VisionInspection.Services
         /// </summary>
         public bool DeleteRecipe(string name)
         {
-            if (name == "1")
+            if (name == "配方1")
             {
                 _logService?.Warn(LogCategory.RECIPE, "System", "不能删除默认配方");
                 return false;
@@ -242,7 +248,7 @@ namespace VisionInspection.Services
             _logService?.Info(LogCategory.RECIPE, "System", $"已删除配方: {name}");
 
             if (_currentRecipeName == name)
-                SwitchRecipe("1");
+                SwitchRecipe("配方1");
 
             OnRecipeListChanged?.Invoke();
             return true;
@@ -271,32 +277,71 @@ namespace VisionInspection.Services
         }
 
         /// <summary>
-        /// 获取下一个可用的配方编号
+        /// 获取下一个可用的配方名称
         /// </summary>
         public string GetNextRecipeName()
         {
             var recipes = GetAllRecipes();
-            int maxNum = 1;
+            int maxNum = 0;
             foreach (var r in recipes)
             {
-                if (int.TryParse(r.Name, out int n) && n >= maxNum)
-                    maxNum = n + 1;
+                if (r.Name.StartsWith("配方") && int.TryParse(r.Name.Substring(2), out int n) && n > maxNum)
+                    maxNum = n;
             }
-            return maxNum.ToString();
+            return string.Format("配方{0}", maxNum + 1);
         }
 
         /// <summary>
-        /// 确保当前配方有默认 VPP 文件
+        /// 在目录中查找 .vpp 文件（多个时选最新修改日期）
+        /// </summary>
+        public static string FindVppFile(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return null;
+                var files = Directory.GetFiles(dir, "*.vpp");
+                if (files.Length == 0) return null;
+                // 排除 CalibJob.vpp 以免检测管线误加载标定 VPP
+                files = files.Where(f =>
+                    !Path.GetFileName(f).StartsWith("CalibJob",
+                        StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (files.Length == 0) return null;
+                return files.OrderByDescending(f => new FileInfo(f).LastWriteTime).First();
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 在目录中查找 .onnx 文件（多个时选最新修改日期）
+        /// </summary>
+        public static string FindOnnxFile(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return null;
+                var files = Directory.GetFiles(dir, "*.onnx");
+                if (files.Length == 0) return null;
+                return files.OrderByDescending(f => new FileInfo(f).LastWriteTime).First();
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// 获取全局默认 VPP 路径（优先从第一个工位的配方目录取，不存在则返回模板路径）
         /// </summary>
         public string EnsureDefaultVpp()
         {
-            string vppPath = CurrentVppPath;
-            string dir = Path.GetDirectoryName(vppPath);
+            // 优先：当前配方/工位1/ 下查找 *.vpp
+            string stationDir = Path.Combine(_recipeRoot, _currentRecipeName, "工位1");
+            string foundVpp = FindVppFile(stationDir);
+            if (!string.IsNullOrEmpty(foundVpp)) return foundVpp;
 
+            // 回退：Config/DefaultJob.vpp（模板文件）
+            string templatePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Config", "DefaultJob.vpp");
+            string dir = Path.GetDirectoryName(templatePath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
-
-            return vppPath;
+            return templatePath;
         }
 
         private void CopyDirectory(string sourceDir, string destDir)

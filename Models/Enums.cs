@@ -13,7 +13,8 @@ namespace VisionInspection.Models
         COM,
         SETTING,
         RECIPE,
-        SYSTEM
+        SYSTEM,
+        FTP
     }
 
     /// <summary>
@@ -103,5 +104,19 @@ namespace VisionInspection.Models
         Offline,
         /// <summary>在线模式（真实相机）</summary>
         Online
+    }
+
+    /// <summary>
+    /// 检测模式：决定 RunOnce 使用哪条检测管线
+    /// 注意：枚举值保持英文（JSON 序列化兼容），UI 显示用中文
+    /// </summary>
+    public enum DetectionMode
+    {
+        /// <summary>传统算法检测（定位/测量/读码）</summary>
+        VisionPro,
+        /// <summary>深度学习检测（外观缺陷检测）</summary>
+        Yolo,
+        /// <summary>传统算法 + 深度学习检测，综合判定</summary>
+        Hybrid
     }
 }

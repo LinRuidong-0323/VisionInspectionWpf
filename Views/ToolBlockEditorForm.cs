@@ -105,6 +105,16 @@ namespace VisionInspection.Views
             }
         }
 
+        /// <summary>
+        /// 从编辑器的 Subject 取回编辑后的 ToolBlock（修复保存 Bug）
+        /// </summary>
+        public Cognex.VisionPro.ToolBlock.CogToolBlock GetEditedToolBlock()
+        {
+            if (_editor != null && !_editor.IsDisposed)
+                return _editor.Subject as Cognex.VisionPro.ToolBlock.CogToolBlock;
+            return _toolBlock;
+        }
+
         private void InitializeComponent()
         {
             this.components = new System.ComponentModel.Container();
