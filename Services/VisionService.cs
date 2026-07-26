@@ -135,16 +135,15 @@ namespace VisionInspection.Services
 
             try
             {
-                // 安全检查：如果磁盘已有有效文件（>100 bytes），且当前 ToolBlock 无工具无输入端子，拒绝覆盖
+                // 安全检查：如果磁盘已有有效文件（>100 bytes），且当前 ToolBlock 无工具，拒绝覆盖
                 if (File.Exists(_currentJobPath))
                 {
                     long diskSize = new FileInfo(_currentJobPath).Length;
                     bool hasNoTools = _toolBlock?.Tools?.Count == 0;
-                    bool hasNoInputs = _toolBlock?.Inputs?.Count == 0;
-                    if (diskSize > 100 && hasNoTools && hasNoInputs)
+                    if (diskSize > 100 && hasNoTools)
                     {
                         _logService?.Error(LogCategory.JOB, "System",
-                            string.Format("[JOB] 拒绝保存：当前 ToolBlock 无工具且无输入端子，磁盘文件 {0} bytes 未被覆盖。", diskSize));
+                            string.Format("[JOB] 拒绝保存：当前 ToolBlock 无工具，磁盘文件 {0} bytes 未被覆盖。", diskSize));
                         return false;
                     }
                     // 保存前自动备份（保留最近 5 个历史版本）

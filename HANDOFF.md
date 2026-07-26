@@ -469,3 +469,17 @@ CREATE TABLE CalibrationRecords (
 | Cognex.VisionPro.* (8个) | `C:\Program Files\Cognex\VisionPro\ReferencedAssemblies\` |
 | MvCameraControl.Net.dll | `D:\软件安装\MVS\Development\DotNet\win64\` |
 | MVSDK_Net.dll + CLIDelegate.dll | `D:\软件安装\MV Viewer\Development\DOTNET DLL\IMV\DOTNET_4.0\x64\` |
+
+---
+
+## 11. 代码修改记录
+
+### 2026-07-26：VPP 保存安全
+
+- 范围：仅调整 `Services/VisionService.cs` 的 `SaveJob()` 保护条件，并记录本次变更；未修改其他功能模块。
+- 根因：`EnsureDefaultJob()` 会为新的 `CogToolBlock` 创建默认 `InputImage` 端子。此前保存保护额外要求“输入端子数为 0”，使“已有有效 VPP 且工具数为 0”的空作业因默认端子存在而能覆盖磁盘文件。
+- 修改前 → 修改后：`diskSize > 100 && hasNoTools && hasNoInputs` → `diskSize > 100 && hasNoTools`。默认输入端子不再构成空工具块覆盖已有 VPP 的豁免条件。
+- 验证：
+  - 修改前的静态失败用例命中被输入端子条件绕过的保护；修改后断言通过。
+  - 已执行 `dotnet build VisionInspectionWpf.sln --no-restore --configuration Debug -p:Platform="Any CPU"`，结果为 0 个错误、4 个既有 CS0414 未使用字段警告。
+  - Claude Code 只读审查尚未完成：在用户确认工作区已信任后再次调用 CLI，仍同时输出本机信任提示，并因 API 账户余额不足（402 Insufficient Balance）在审查前终止；未生成审查结论，也未修改文件。根据总协调规则，本模块不单独重试审查，待全部功能改造完成后统一审查、按意见修正（如有）、复编译并确认最终提交范围。
