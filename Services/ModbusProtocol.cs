@@ -89,6 +89,79 @@ namespace VisionInspection.Services
         }
 
         /// <summary>
+        /// 校验 Modbus TCP 响应的 MBAP 头及完整帧长度。
+        /// </summary>
+        public static bool ValidateTcpFrame(byte[] response, ushort expectedTransactionId, out string error)
+        {
+            error = null;
+            if (response == null || response.Length < 9)
+            {
+                error = "TCP 响应长度不足";
+                return false;
+            }
+
+            ushort transactionId = (ushort)((response[0] << 8) | response[1]);
+            ushort protocolId = (ushort)((response[2] << 8) | response[3]);
+            ushort length = (ushort)((response[4] << 8) | response[5]);
+            if (transactionId != expectedTransactionId)
+            {
+                error = "TCP 事务标识不匹配";
+                return false;
+            }
+            if (protocolId != 0)
+            {
+                error = "TCP 协议标识无效";
+                return false;
+            }
+            if (length < 3 || response.Length != 6 + length)
+            {
+                error = "TCP MBAP 长度字段无效";
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 校验 Modbus RTU 响应的 CRC-16。
+        /// </summary>
+        public static bool ValidateRtuFrame(byte[] response, out string error)
+        {
+            error = null;
+            if (response == null || response.Length < 5)
+            {
+                error = "RTU 响应长度不足";
+                return false;
+            }
+
+            byte[] data = new byte[response.Length - 2];
+            Buffer.BlockCopy(response, 0, data, 0, data.Length);
+            byte[] crc = CalculateCrc(data);
+            if (response[response.Length - 2] != crc[0] || response[response.Length - 1] != crc[1])
+            {
+                error = "RTU CRC 校验失败";
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// 按明确的传输类型检查 Modbus 异常响应，避免 TCP/RTU 长度猜测。
+        /// </summary>
+        public static bool IsExceptionResponse(byte[] response, bool isTcp, out byte exceptionCode)
+        {
+            exceptionCode = 0;
+            int functionIndex = isTcp ? 7 : 1;
+            if (response == null || response.Length <= functionIndex + 1)
+                return false;
+
+            if ((response[functionIndex] & 0x80) == 0)
+                return false;
+
+            exceptionCode = response[functionIndex + 1];
+            return true;
+        }
+
+        /// <summary>
         /// 将 Modbus 响应字节数组解码为对应的数据类型值
         /// </summary>
         public static object DecodeRegisterValue(byte[] bytes, ModbusDataType type)

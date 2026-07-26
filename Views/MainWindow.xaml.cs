@@ -31,6 +31,7 @@ namespace VisionInspection.Views
         private CsvExportService _csvExportService;
         private CameraService _cameraService;
         private ModbusService _modbusService;
+        private PlcResultWriterService _plcResultWriterService;
         private LightService _lightService;
         private FtpUploadService _ftpService;
         private YoloService _yoloService;
@@ -936,6 +937,7 @@ namespace VisionInspection.Views
 
             var modbusCfg = _appSettings.Modbus ?? new ModbusConfig();
             _modbusService = new ModbusService(_logService, modbusCfg);
+            _plcResultWriterService = new PlcResultWriterService(_modbusService, modbusCfg, _logService);
 
             _tcpConfig = new TcpConfig
             {
@@ -1926,7 +1928,7 @@ namespace VisionInspection.Views
             var result = vs.RunOnce();
             result.StationIndex = station?.Index ?? 0;
             result.StationName = station?.Name ?? "默认工位";
-            _resultService.RecordResult(result);
+            PublishInspectionResult(station, result);
             if (station == null) // 默认工位更新帧率
                 StsFrame.Text = string.Format("帧率: {0:F1} FPS", 1000.0 / Math.Max(result.CycleTimeMs, 1));
 
@@ -1962,6 +1964,25 @@ namespace VisionInspection.Views
                 }
                 TryFtpUpload(result.Verdict);
             }
+        }
+
+        /// <summary>
+        /// 将检测结果按“数据库 → PLC → 日志”的统一出口发布。
+        /// </summary>
+        private void PublishInspectionResult(StationConfig station, InspectionResult result)
+        {
+            if (result == null) return;
+
+            _resultService?.RecordResult(result);
+
+            if (_plcResultWriterService == null)
+            {
+                _logService?.Warn(LogCategory.TCP, "PLC",
+                    "PLC 回写服务未初始化，检测结果仅保存到数据库");
+                return;
+            }
+
+            _plcResultWriterService.WriteResult(station, result);
         }
 
         /// <summary>
@@ -2022,7 +2043,7 @@ namespace VisionInspection.Views
                     YoloConfThreshold = yoloSvc.ConfThreshold,
                 };
 
-                _resultService.RecordResult(result);
+                PublishInspectionResult(station, result);
 
                 // 画框 + 显示：直接用绘制好的位图作为 Image（避免 InteractiveGraphics 闪屏）
                 var drawn = yoloSvc.DrawDetections(bmp, dets);

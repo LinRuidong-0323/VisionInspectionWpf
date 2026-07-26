@@ -8,78 +8,45 @@ using VisionInspection.Models;
 namespace VisionInspection.Services
 {
     /// <summary>
-    /// Modbus 通讯服务实现
-    /// 支持 Modbus TCP 和 Modbus RTU 两种模式
-    /// 实现 ICommunicationService 接口，可被系统统一管理
+    /// Modbus TCP/RTU 通讯服务。所有请求响应事务由同一把锁串行化，避免轮询与业务写入交叉读取响应帧。
     /// </summary>
     public class ModbusService : ICommunicationService, IDisposable
     {
         private readonly ILogService _logService;
         private readonly ModbusConfig _config;
-
-        // TCP 模式
+        private readonly object _lock = new object();
         private TcpClient _tcpClient;
         private NetworkStream _netStream;
-
-        // RTU 模式
         private SerialPort _serialPort;
-
-        // 轮询线程
         private Thread _pollThread;
         private CancellationTokenSource _cts;
-        private readonly object _lock = new object();
-        private ushort _transactionId;
+        private int _transactionId;
         private volatile bool _isRunning;
 
-        /// <summary>通讯名称（用于日志和 UI 显示）</summary>
-        public string Name
-        {
-            get
-            {
-                if (_config.Type == CommunicationType.ModbusTCP)
-                    return string.Format("ModbusTCP ({0}:{1})", _config.IpAddress, _config.Port);
-                return string.Format("ModbusRTU ({0}:{1})", _config.PortName, _config.BaudRate);
-            }
-        }
-
-        /// <summary>是否正在运行</summary>
-        public bool IsRunning => _isRunning;
-
-        #region 事件
-
-        /// <summary>接收到数据时触发</summary>
-        public event Action<string, byte[]> OnDataReceived;
-
-        /// <summary>发送数据时触发</summary>
-        public event Action<string, byte[]> OnDataSent;
-
-        /// <summary>状态变更时触发</summary>
-        public event Action<bool> OnStatusChanged;
-
-        /// <summary>错误发生时触发</summary>
-        public event Action<string> OnError;
-
-        /// <summary>寄存器值更新时触发（key=寄存器名称, value=当前值）</summary>
-        public event Action<Dictionary<string, object>> OnRegistersUpdated;
-
-        #endregion
-
-        /// <summary>
-        /// 构造函数
-        /// </summary>
-        /// <param name="logService">日志服务</param>
-        /// <param name="config">Modbus 配置</param>
         public ModbusService(ILogService logService, ModbusConfig config)
         {
             _logService = logService;
             _config = config ?? new ModbusConfig();
         }
 
-        #region 启动/停止
+        public string Name
+        {
+            get
+            {
+                return _config.Type == CommunicationType.ModbusTCP
+                    ? string.Format("ModbusTCP ({0}:{1})", _config.IpAddress, _config.Port)
+                    : string.Format("ModbusRTU ({0}:{1})", _config.PortName, _config.BaudRate);
+            }
+        }
 
-        /// <summary>
-        /// 启动 Modbus 通讯
-        /// </summary>
+        public bool IsRunning { get { return _isRunning; } }
+
+        public event Action<string, byte[]> OnDataReceived;
+        public event Action<string, byte[]> OnDataSent;
+        public event Action<bool> OnStatusChanged;
+        public event Action<string> OnError;
+        public event Action<Dictionary<string, object>> OnRegistersUpdated;
+
         public bool Start()
         {
             lock (_lock)
@@ -89,349 +56,427 @@ namespace VisionInspection.Services
 
                 try
                 {
-                    if (_config.Type == CommunicationType.ModbusTCP)
-                    {
-                        _tcpClient = new TcpClient();
-                        _tcpClient.Connect(_config.IpAddress, _config.Port);
-                        _netStream = _tcpClient.GetStream();
-                        _tcpClient.ReceiveTimeout = _config.TimeoutMs;
-                        _tcpClient.SendTimeout = _config.TimeoutMs;
-                    }
-                    else
-                    {
-                        _serialPort = new SerialPort(
-                            _config.PortName,
-                            _config.BaudRate,
-                            _config.Parity,
-                            _config.DataBits,
-                            _config.StopBits);
-                        _serialPort.ReadTimeout = _config.TimeoutMs;
-                        _serialPort.WriteTimeout = _config.TimeoutMs;
-                        _serialPort.Open();
-                    }
-
+                    EnsureConnected();
                     _isRunning = true;
                     _cts = new CancellationTokenSource();
-                    _pollThread = new Thread(PollLoop)
-                    {
-                        IsBackground = true,
-                        Name = "ModbusPollThread"
-                    };
+                    _pollThread = new Thread(PollLoop) { IsBackground = true, Name = "ModbusPollThread" };
                     _pollThread.Start();
-
                     _logService?.Info(LogCategory.TCP, "System", Name + " 已启动");
                     OnStatusChanged?.Invoke(true);
                     return true;
                 }
                 catch (Exception ex)
                 {
-                    _logService?.Error(LogCategory.TCP, "System", Name + " 启动失败: " + ex.Message);
-                    OnError?.Invoke(ex.Message);
+                    CloseConnection();
+                    ReportError("启动失败: " + ex.Message);
                     return false;
                 }
             }
         }
 
-        /// <summary>
-        /// 停止 Modbus 通讯
-        /// </summary>
         public void Stop()
         {
+            bool notify;
             lock (_lock)
             {
+                notify = _isRunning;
                 _isRunning = false;
-                _cts?.Cancel();
-
-                try { _netStream?.Close(); } catch { }
-                try { _tcpClient?.Close(); } catch { }
-                try { _serialPort?.Close(); } catch { }
-
+                if (_cts != null)
+                    _cts.Cancel();
+                CloseConnection();
+            }
+            if (notify)
+            {
                 _logService?.Info(LogCategory.TCP, "System", Name + " 已停止");
                 OnStatusChanged?.Invoke(false);
             }
         }
 
-        #endregion
-
-        #region 发送
-
-        /// <summary>
-        /// 发送字符串数据（自动尝试解析为 HEX 或 ASCII）
-        /// </summary>
         public void Send(string data)
         {
-            var bytes = ParseHexOrAscii(data);
+            byte[] bytes = ParseHexOrAscii(data);
             if (bytes != null)
                 Send(bytes);
         }
 
-        /// <summary>
-        /// 发送字节数据
-        /// </summary>
         public void Send(byte[] data)
         {
+            if (data == null || data.Length == 0)
+                return;
             lock (_lock)
             {
                 if (!_isRunning)
                     return;
-
                 try
                 {
-                    if (_netStream != null)
-                    {
-                        _netStream.Write(data, 0, data.Length);
-                        _netStream.Flush();
-                    }
-                    else if (_serialPort != null)
-                    {
-                        _serialPort.Write(data, 0, data.Length);
-                    }
-
+                    EnsureConnected();
+                    WriteRequest(data);
                     OnDataSent?.Invoke("Modbus", data);
                 }
                 catch (Exception ex)
                 {
-                    OnError?.Invoke("发送失败: " + ex.Message);
+                    CloseConnection();
+                    ReportError("发送失败: " + ex.Message);
                 }
             }
         }
 
-        #endregion
-
-        #region Modbus 功能操作
-
-        /// <summary>
-        /// 读取保持寄存器（功能码 0x03）
-        /// </summary>
-        /// <param name="slaveId">从站地址</param>
-        /// <param name="startAddr">起始地址</param>
-        /// <param name="count">寄存器数量</param>
-        /// <param name="values">输出读取到的值</param>
-        /// <returns>true 表示读取成功</returns>
         public bool ReadHoldingRegisters(byte slaveId, ushort startAddr, ushort count, out ushort[] values)
         {
             values = null;
-
-            var req = BuildReadRequest(slaveId, 0x03, startAddr, count);
-            var resp = SendAndReceive(req);
-            if (resp == null)
+            if (count == 0)
                 return false;
 
+            byte[] request = BuildRequest(slaveId, 0x03, startAddr, count);
+            byte[] response = SendAndReceive(request);
+            if (response == null)
+                return false;
+
+            bool isTcp = IsTcp;
             byte exceptionCode;
-            if (ModbusProtocol.IsExceptionResponse(resp, out exceptionCode))
+            if (ModbusProtocol.IsExceptionResponse(response, isTcp, out exceptionCode))
             {
-                OnError?.Invoke(string.Format("Modbus 异常码: 0x{0:X2}", exceptionCode));
+                ReportError(string.Format("Modbus 读取异常码: 0x{0:X2}", exceptionCode));
                 return false;
             }
 
-            // 解析响应数据
-            int dataIdx = resp.Length >= 8 ? 9 : 3;               // TCP: MBAP(7) + 功能码(1) + 字节数(1)
-            int byteCount = resp[dataIdx - 1];                     // RTU: 从站(1) + 功能码(1) + 字节数(1)
-            values = new ushort[byteCount / 2];
-            for (int i = 0; i < values.Length; i++)
-                values[i] = (ushort)((resp[dataIdx + i * 2] << 8) | resp[dataIdx + i * 2 + 1]);
+            int byteCountIndex = isTcp ? 8 : 2;
+            int dataIndex = isTcp ? 9 : 3;
+            int expectedByteCount = count * 2;
+            int expectedLength = dataIndex + expectedByteCount + (isTcp ? 0 : 2);
+            if (response.Length != expectedLength || response[byteCountIndex] != expectedByteCount)
+            {
+                ReportError("Modbus 读取响应长度或字节计数不匹配");
+                return false;
+            }
 
+            values = new ushort[count];
+            for (int i = 0; i < count; i++)
+                values[i] = (ushort)((response[dataIndex + i * 2] << 8) | response[dataIndex + i * 2 + 1]);
             return true;
         }
 
-        /// <summary>
-        /// 写单个保持寄存器（功能码 0x06）
-        /// </summary>
-        /// <param name="slaveId">从站地址</param>
-        /// <param name="addr">寄存器地址</param>
-        /// <param name="value">写入值</param>
-        /// <returns>true 表示写入成功</returns>
         public bool WriteSingleRegister(byte slaveId, ushort addr, ushort value)
         {
-            var req = new byte[8]
+            byte[] request = BuildRequest(slaveId, 0x06, addr, value);
+            byte[] response = SendAndReceive(request);
+            if (response == null)
+                return false;
+
+            bool isTcp = IsTcp;
+            byte exceptionCode;
+            if (ModbusProtocol.IsExceptionResponse(response, isTcp, out exceptionCode))
             {
-                slaveId, 0x06,
-                (byte)(addr >> 8), (byte)(addr & 0xFF),
-                (byte)(value >> 8), (byte)(value & 0xFF),
-                0, 0
-            };
-            var crc = ModbusProtocol.CalculateCrc(
-                new byte[] { slaveId, 0x06, (byte)(addr >> 8), (byte)(addr & 0xFF), (byte)(value >> 8), (byte)(value & 0xFF) });
-            req[6] = crc[0];
-            req[7] = crc[1];
-
-            var resp = SendAndReceive(req);
-            return resp != null;
-        }
-
-        #endregion
-
-        #region 内部方法
-
-        /// <summary>
-        /// 构建读取请求报文（TCP 或 RTU 格式）
-        /// </summary>
-        private byte[] BuildReadRequest(byte slaveId, byte funcCode, ushort startAddr, ushort count)
-        {
-            var pdu = new byte[]
-            {
-                slaveId,
-                funcCode,
-                (byte)(startAddr >> 8), (byte)(startAddr & 0xFF),
-                (byte)(count >> 8), (byte)(count & 0xFF)
-            };
-
-            if (_config.Type == CommunicationType.ModbusTCP)
-            {
-                _transactionId++;
-                ushort len = (ushort)(pdu.Length - 1);             // 单元标识符 + PDU（不含从站地址）的长度
-                var mbap = ModbusProtocol.BuildMbapHeader(_transactionId, len, slaveId);
-                var adu = new byte[mbap.Length + pdu.Length - 1];   // MBAP + PDU（去掉重复的从站地址）
-                Array.Copy(mbap, 0, adu, 0, mbap.Length);
-                Array.Copy(pdu, 1, adu, mbap.Length, pdu.Length - 1);
-                return adu;
+                ReportError(string.Format("Modbus 写入异常码: 0x{0:X2}", exceptionCode));
+                return false;
             }
 
-            // RTU: PDU + CRC
-            var crc = ModbusProtocol.CalculateCrc(pdu);
-            var rtuFrame = new byte[pdu.Length + 2];
-            Array.Copy(pdu, 0, rtuFrame, 0, pdu.Length);
-            rtuFrame[pdu.Length] = crc[0];
-            rtuFrame[pdu.Length + 1] = crc[1];
-            return rtuFrame;
+            int addressIndex = isTcp ? 8 : 2;
+            int valueIndex = isTcp ? 10 : 4;
+            int expectedLength = isTcp ? 12 : 8;
+            ushort echoedAddress = (ushort)((response[addressIndex] << 8) | response[addressIndex + 1]);
+            ushort echoedValue = (ushort)((response[valueIndex] << 8) | response[valueIndex + 1]);
+            if (response.Length != expectedLength || echoedAddress != addr || echoedValue != value)
+            {
+                ReportError("Modbus 写入响应校验失败");
+                return false;
+            }
+            return true;
         }
 
-        /// <summary>
-        /// 发送请求并接收响应
-        /// </summary>
+        private bool IsTcp { get { return _config.Type == CommunicationType.ModbusTCP; } }
+
+        private byte[] BuildRequest(byte slaveId, byte functionCode, ushort firstValue, ushort secondValue)
+        {
+            byte[] pdu = new byte[]
+            {
+                functionCode,
+                (byte)(firstValue >> 8), (byte)(firstValue & 0xFF),
+                (byte)(secondValue >> 8), (byte)(secondValue & 0xFF)
+            };
+            if (IsTcp)
+            {
+                ushort transactionId = unchecked((ushort)Interlocked.Increment(ref _transactionId));
+                byte[] mbap = ModbusProtocol.BuildMbapHeader(transactionId, (ushort)(1 + pdu.Length), slaveId);
+                byte[] frame = new byte[mbap.Length + pdu.Length];
+                Buffer.BlockCopy(mbap, 0, frame, 0, mbap.Length);
+                Buffer.BlockCopy(pdu, 0, frame, mbap.Length, pdu.Length);
+                return frame;
+            }
+
+            byte[] rtu = new byte[1 + pdu.Length + 2];
+            rtu[0] = slaveId;
+            Buffer.BlockCopy(pdu, 0, rtu, 1, pdu.Length);
+            byte[] crcInput = new byte[1 + pdu.Length];
+            Buffer.BlockCopy(rtu, 0, crcInput, 0, crcInput.Length);
+            byte[] crc = ModbusProtocol.CalculateCrc(crcInput);
+            rtu[rtu.Length - 2] = crc[0];
+            rtu[rtu.Length - 1] = crc[1];
+            return rtu;
+        }
+
         private byte[] SendAndReceive(byte[] request)
         {
-            try
+            for (int attempt = 1; attempt <= 2; attempt++)
             {
-                if (_netStream != null)
+                lock (_lock)
                 {
-                    _netStream.Write(request, 0, request.Length);
-                    OnDataSent?.Invoke("Modbus", request);
-
-                    var resp = new byte[256];
-                    int read = _netStream.Read(resp, 0, resp.Length);
-                    var result = new byte[read];
-                    Array.Copy(resp, result, read);
-                    OnDataReceived?.Invoke("Modbus", result);
-                    return result;
+                    if (!_isRunning)
+                        return null;
+                    try
+                    {
+                        EnsureConnected();
+                        WriteRequest(request);
+                        OnDataSent?.Invoke("Modbus", request);
+                        byte[] response = IsTcp ? ReadTcpResponse(request) : ReadRtuResponse();
+                        ValidateResponse(request, response);
+                        OnDataReceived?.Invoke("Modbus", response);
+                        return response;
+                    }
+                    catch (Exception ex)
+                    {
+                        CloseConnection();
+                        if (attempt == 2)
+                        {
+                            ReportError("通讯失败: " + ex.Message);
+                            return null;
+                        }
+                        _logService?.Warn(LogCategory.TCP, "System", "Modbus 通讯中断，正在重连: " + ex.Message);
+                    }
                 }
-                else if (_serialPort != null)
-                {
-                    _serialPort.Write(request, 0, request.Length);
-                    OnDataSent?.Invoke("Modbus", request);
-
-                    // RTU 模式下等待设备响应（3.5 字符时间）
-                    Thread.Sleep(50);
-
-                    var resp = new byte[256];
-                    int read = _serialPort.Read(resp, 0, resp.Length);
-                    var result = new byte[read];
-                    Array.Copy(resp, result, read);
-                    OnDataReceived?.Invoke("Modbus", result);
-                    return result;
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService?.Warn(LogCategory.TCP, "System", "Modbus通讯异常: " + ex.Message);
+                Thread.Sleep(50);
             }
             return null;
         }
 
-        /// <summary>
-        /// 寄存器轮询循环（后台线程）
-        /// </summary>
+        private void EnsureConnected()
+        {
+            if (IsTcp)
+            {
+                if (_tcpClient != null && _tcpClient.Connected && _netStream != null)
+                    return;
+                CloseConnection();
+                TcpClient client = new TcpClient();
+                try
+                {
+                    IAsyncResult result = client.BeginConnect(_config.IpAddress, _config.Port, null, null);
+                    if (!result.AsyncWaitHandle.WaitOne(GetTimeoutMs()))
+                        throw new TimeoutException("TCP 连接超时");
+                    client.EndConnect(result);
+                    client.ReceiveTimeout = GetTimeoutMs();
+                    client.SendTimeout = GetTimeoutMs();
+                    NetworkStream stream = client.GetStream();
+                    stream.ReadTimeout = GetTimeoutMs();
+                    stream.WriteTimeout = GetTimeoutMs();
+                    _tcpClient = client;
+                    _netStream = stream;
+                }
+                catch
+                {
+                    client.Close();
+                    throw;
+                }
+            }
+            else
+            {
+                if (_serialPort != null && _serialPort.IsOpen)
+                    return;
+                CloseConnection();
+                _serialPort = new SerialPort(_config.PortName, _config.BaudRate, _config.Parity, _config.DataBits, _config.StopBits);
+                _serialPort.ReadTimeout = GetTimeoutMs();
+                _serialPort.WriteTimeout = GetTimeoutMs();
+                _serialPort.Open();
+            }
+        }
+
+        private void WriteRequest(byte[] request)
+        {
+            if (IsTcp)
+            {
+                _netStream.Write(request, 0, request.Length);
+                _netStream.Flush();
+            }
+            else
+            {
+                _serialPort.Write(request, 0, request.Length);
+            }
+        }
+
+        private byte[] ReadTcpResponse(byte[] request)
+        {
+            byte[] header = ReadExactly(_netStream, 6);
+            ushort length = (ushort)((header[4] << 8) | header[5]);
+            if (length < 3 || length > 254)
+                throw new InvalidOperationException("TCP MBAP 长度字段无效");
+            byte[] body = ReadExactly(_netStream, length);
+            byte[] response = new byte[header.Length + body.Length];
+            Buffer.BlockCopy(header, 0, response, 0, header.Length);
+            Buffer.BlockCopy(body, 0, response, header.Length, body.Length);
+            return response;
+        }
+
+        private byte[] ReadRtuResponse()
+        {
+            byte[] prefix = ReadExactly(_serialPort, 2);
+            byte[] tail;
+            if ((prefix[1] & 0x80) != 0)
+            {
+                tail = ReadExactly(_serialPort, 3);
+            }
+            else if (prefix[1] == 0x03)
+            {
+                byte[] byteCount = ReadExactly(_serialPort, 1);
+                byte[] dataAndCrc = ReadExactly(_serialPort, byteCount[0] + 2);
+                tail = new byte[byteCount.Length + dataAndCrc.Length];
+                Buffer.BlockCopy(byteCount, 0, tail, 0, byteCount.Length);
+                Buffer.BlockCopy(dataAndCrc, 0, tail, byteCount.Length, dataAndCrc.Length);
+            }
+            else if (prefix[1] == 0x06)
+            {
+                tail = ReadExactly(_serialPort, 6);
+            }
+            else
+                throw new InvalidOperationException("不支持的 RTU 响应功能码");
+
+            byte[] response = new byte[prefix.Length + tail.Length];
+            Buffer.BlockCopy(prefix, 0, response, 0, prefix.Length);
+            Buffer.BlockCopy(tail, 0, response, prefix.Length, tail.Length);
+            return response;
+        }
+
+        private void ValidateResponse(byte[] request, byte[] response)
+        {
+            if (response == null)
+                throw new InvalidOperationException("未收到响应");
+            if (IsTcp)
+            {
+                ushort transactionId = (ushort)((request[0] << 8) | request[1]);
+                string error;
+                if (!ModbusProtocol.ValidateTcpFrame(response, transactionId, out error))
+                    throw new InvalidOperationException(error);
+                if (response[6] != request[6])
+                    throw new InvalidOperationException("TCP 单元标识不匹配");
+                if (response[7] != request[7] && response[7] != (byte)(request[7] | 0x80))
+                    throw new InvalidOperationException("TCP 功能码不匹配");
+            }
+            else
+            {
+                string error;
+                if (!ModbusProtocol.ValidateRtuFrame(response, out error))
+                    throw new InvalidOperationException(error);
+                if (response[0] != request[0])
+                    throw new InvalidOperationException("RTU 从站地址不匹配");
+                if (response[1] != request[1] && response[1] != (byte)(request[1] | 0x80))
+                    throw new InvalidOperationException("RTU 功能码不匹配");
+            }
+        }
+
+        private static byte[] ReadExactly(NetworkStream stream, int length)
+        {
+            byte[] buffer = new byte[length];
+            int offset = 0;
+            while (offset < length)
+            {
+                int read = stream.Read(buffer, offset, length - offset);
+                if (read == 0)
+                    throw new InvalidOperationException("TCP 连接已关闭");
+                offset += read;
+            }
+            return buffer;
+        }
+
+        private static byte[] ReadExactly(SerialPort port, int length)
+        {
+            byte[] buffer = new byte[length];
+            int offset = 0;
+            while (offset < length)
+                offset += port.Read(buffer, offset, length - offset);
+            return buffer;
+        }
+
+        private int GetTimeoutMs()
+        {
+            return Math.Max(100, _config.TimeoutMs);
+        }
+
+        private void CloseConnection()
+        {
+            try { if (_netStream != null) _netStream.Close(); } catch { }
+            try { if (_tcpClient != null) _tcpClient.Close(); } catch { }
+            try { if (_serialPort != null) _serialPort.Close(); } catch { }
+            _netStream = null;
+            _tcpClient = null;
+            _serialPort = null;
+        }
+
         private void PollLoop()
         {
-            while (_isRunning && !_cts.Token.IsCancellationRequested)
+            CancellationTokenSource source = _cts;
+            while (_isRunning && source != null && !source.IsCancellationRequested)
             {
                 try
                 {
-                    if (_config.Registers.Count > 0)
+                    if (_config.Registers != null && _config.Registers.Count > 0)
                     {
-                        var updates = new Dictionary<string, object>();
-                        foreach (var reg in _config.Registers)
+                        Dictionary<string, object> updates = new Dictionary<string, object>();
+                        foreach (ModbusRegister reg in _config.Registers)
                         {
-                            // 32 位类型需要读取 2 个寄存器
-                            ushort count = (reg.DataType == ModbusDataType.UInt32 ||
-                                            reg.DataType == ModbusDataType.Int32 ||
-                                            reg.DataType == ModbusDataType.Float32)
-                                ? (ushort)2
-                                : (ushort)1;
-
-                            ushort[] vals;
-                            if (ReadHoldingRegisters(_config.SlaveId, reg.Address, count, out vals) && vals.Length > 0)
+                            ushort count = (reg.DataType == ModbusDataType.UInt32 || reg.DataType == ModbusDataType.Int32 || reg.DataType == ModbusDataType.Float32) ? (ushort)2 : (ushort)1;
+                            ushort[] values;
+                            if (ReadHoldingRegisters(_config.SlaveId, reg.Address, count, out values) && values.Length > 0)
                             {
-                                var bytes = new List<byte>();
-                                foreach (var v in vals)
+                                List<byte> bytes = new List<byte>();
+                                foreach (ushort value in values)
                                 {
-                                    bytes.Add((byte)(v >> 8));
-                                    bytes.Add((byte)(v & 0xFF));
+                                    bytes.Add((byte)(value >> 8));
+                                    bytes.Add((byte)(value & 0xFF));
                                 }
                                 reg.CurrentValue = ModbusProtocol.DecodeRegisterValue(bytes.ToArray(), reg.DataType);
                                 updates[reg.Name] = reg.CurrentValue;
                             }
                         }
-
                         if (updates.Count > 0)
                             OnRegistersUpdated?.Invoke(updates);
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // 轮询异常不中断循环
+                    _logService?.Warn(LogCategory.TCP, "System", "Modbus 轮询异常: " + ex.Message);
                 }
-
-                Thread.Sleep(_config.PollingIntervalMs);
+                Thread.Sleep(Math.Max(50, _config.PollingIntervalMs));
             }
         }
 
-        /// <summary>
-        /// 尝试将输入字符串解析为 HEX 或 ASCII
-        /// </summary>
         private byte[] ParseHexOrAscii(string data)
         {
             if (string.IsNullOrEmpty(data))
                 return null;
-
             data = data.Replace(" ", "");
-            try
-            {
-                return HexToBytes(data);
-            }
-            catch
-            {
-                return System.Text.Encoding.ASCII.GetBytes(data);
-            }
+            try { return HexToBytes(data); }
+            catch { return System.Text.Encoding.ASCII.GetBytes(data); }
         }
 
-        /// <summary>
-        /// HEX 字符串转字节数组
-        /// </summary>
-        private byte[] HexToBytes(string hex)
+        private static byte[] HexToBytes(string hex)
         {
             if (hex.Length % 2 != 0)
-                throw new FormatException("Hex length must be even");
-
-            var bytes = new byte[hex.Length / 2];
+                throw new FormatException("十六进制长度必须为偶数");
+            byte[] bytes = new byte[hex.Length / 2];
             for (int i = 0; i < bytes.Length; i++)
                 bytes[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
             return bytes;
         }
 
-        #endregion
+        private void ReportError(string message)
+        {
+            _logService?.Error(LogCategory.TCP, "System", Name + " " + message);
+            OnError?.Invoke(message);
+        }
 
-        #region IDisposable
-
-        /// <summary>
-        /// 释放资源
-        /// </summary>
         public void Dispose()
         {
             Stop();
-            _cts?.Dispose();
+            if (_cts != null)
+                _cts.Dispose();
         }
-
-        #endregion
     }
 }
