@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -62,8 +63,10 @@ namespace VisionInspection.Views
         private bool _filterInfo = true, _filterWarn = true, _filterError = true, _filterDebug = false;
 
         // ============ 状态 ============
-        private bool _isRunning;
-        private bool _inRunCycle;  // 正在执行 RunOnce 循环中，禁止自动刷新画面
+        private readonly InspectionScheduler _inspectionScheduler = new InspectionScheduler();
+        private volatile bool _isRunning;
+        private volatile bool _inRunCycle;  // 正在执行 RunOnce 循环中，禁止自动刷新画面
+        private volatile bool _isClosing;
         private bool _folderFirstRun = true; // 文件夹模式下，第一次运行不切图
         private string _lastImagePath;
         private string _lastFolderPath;
@@ -863,12 +866,16 @@ namespace VisionInspection.Views
 
             // 相机事件
             _cameraService.OnImageReady += img =>
-                Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (_inRunCycle) return;
+                RunOnUi(() =>
                 {
+                    if (_inRunCycle) return;
                     if (_appSettings.RunMode == RunMode.Online)
                         RefreshAllStationDisplays(img);
                     StsFrame.Text = string.Format("帧率: {0:F1} FPS", _cameraService.FrameRate);
-                }));
+                });
+            };
             _cameraService.OnConnectionChanged += connected =>
                 Dispatcher.BeginInvoke(new Action(() =>
                     StsMode.Text = connected ? "  在线模式  " : "  离线模式  "));
@@ -880,8 +887,23 @@ namespace VisionInspection.Views
             _simImageService.OnImageReady += img =>
             {
                 if (_inRunCycle) return; // ★ 排队前检查，运行中直接跳过不排队
-                Dispatcher.BeginInvoke(new Action(() => RefreshAllStationDisplays(img)));
+                RunOnUi(() =>
+                {
+                    if (!_inRunCycle)
+                        RefreshAllStationDisplays(img);
+                });
             };
+
+            _inspectionScheduler.CycleFailed += (ex, retryCount) =>
+                RunOnUi(() => _logService?.Error(LogCategory.JOB, "System",
+                    string.Format("连续检测异常（第 {0} 次重试）: {1}", retryCount, ex)));
+            _inspectionScheduler.Stopped += () =>
+                RunOnUi(() =>
+                {
+                    _isRunning = false;
+                    _inRunCycle = false;
+                    _logService?.Info(LogCategory.JOB, "System", "连续检测后台任务已停止并释放。");
+                });
 
             // TCP 状态
             _communicationManager.TcpStatusChanged += running =>
@@ -966,6 +988,20 @@ namespace VisionInspection.Views
                     return;
                 }
 
+                _isClosing = true;
+                try
+                {
+                    _inspectionScheduler.StopAsync().GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    _logService?.Error(LogCategory.JOB, "System", "退出时停止连续检测失败: " + ex);
+                }
+                finally
+                {
+                    _inspectionScheduler.Dispose();
+                }
+
                 // ---- 释放所有服务（停止后台线程/Timer/COM） ----
                 _simImageService?.StopPlayback();
                 _cameraService?.Dispose();
@@ -998,6 +1034,35 @@ namespace VisionInspection.Views
 
             // 加载完成
             this.Loaded += (s, e) => OnLoaded();
+        }
+
+        /// <summary>
+        /// 将界面更新安全切回 WPF UI 线程。
+        /// </summary>
+        private void RunOnUi(Action action)
+        {
+            if (action == null || _isClosing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                return;
+
+            try
+            {
+                if (Dispatcher.CheckAccess())
+                {
+                    action();
+                    return;
+                }
+
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_isClosing || Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+                        return;
+                    action();
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                // 应用退出期间 Dispatcher 已不可用，无需再更新界面。
+            }
         }
 
         // ================================================================
@@ -1682,6 +1747,197 @@ namespace VisionInspection.Views
         }
 
         /// <summary>
+        /// 连续检测的单个后台循环。此方法只处理采图、算法、数据与日志，
+        /// 所有 VisionPro ActiveX 和 WPF 控件更新均通过 RunOnUi 回到 UI 线程。
+        /// </summary>
+        private void RunContinuousCycle(CancellationToken cancellationToken)
+        {
+            _inRunCycle = true;
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                bool isSeq = _simImageService.SourceType == ImageSourceType.ImageSequence ||
+                             _simImageService.SourceType == ImageSourceType.VideoFile;
+                if (isSeq && !_folderFirstRun && _appSettings.RunMode == RunMode.Offline)
+                    _simImageService.StepNext();
+
+                var stationsToRun = _appSettings.DetectionMode == DetectionMode.Hybrid
+                    ? _appSettings.Stations?.ToList()
+                    : _appSettings.Stations?.Where(s => s.DetectionMode == _appSettings.DetectionMode).ToList();
+                if (stationsToRun == null || stationsToRun.Count == 0)
+                    return;
+
+                foreach (var station in stationsToRun)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    var image = GetStationImage(station, advanceIndex: true);
+                    if (image == null)
+                    {
+                        _logService?.Warn(LogCategory.JOB, "System",
+                            string.Format("{0}: 获取图像失败", station.Name));
+                        continue;
+                    }
+
+                    switch (station.DetectionMode)
+                    {
+                        case DetectionMode.VisionPro:
+                            RunContinuousVisionProOnce(station, image, cancellationToken);
+                            break;
+                        case DetectionMode.Yolo:
+                            RunContinuousYoloOnce(station, image, cancellationToken);
+                            break;
+                    }
+                }
+
+                if (isSeq)
+                    _folderFirstRun = false;
+
+                RunOnUi(RefreshStatistics);
+            }
+            finally
+            {
+                _inRunCycle = false;
+            }
+        }
+
+        /// <summary>后台执行单工位 VisionPro 检测，并将显示操作派发到 UI 线程。</summary>
+        private void RunContinuousVisionProOnce(StationConfig station, ICogImage currentImage,
+            CancellationToken cancellationToken)
+        {
+            var visionService = GetVisionService(station.Index);
+            if (visionService == null || !visionService.IsJobLoaded)
+            {
+                _logService?.Warn(LogCategory.JOB, "System",
+                    string.Format("{0}: VisionPro 作业未加载", station.Name));
+                return;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            visionService.SetInputImage(currentImage);
+            var result = visionService.RunOnce();
+            cancellationToken.ThrowIfCancellationRequested();
+
+            result.StationIndex = station.Index;
+            result.StationName = station.Name;
+            PublishInspectionResult(station, result);
+            var runRecord = visionService.GetLastRunRecord();
+
+            RunOnUi(() =>
+            {
+                if (!_stationCells.TryGetValue(station.Index, out var cell))
+                    return;
+
+                try
+                {
+                    // CogRecordDisplay 为 ActiveX 控件，只能在 UI 线程访问。
+                    cell.Display.Image = currentImage;
+                    cell.Display.InteractiveGraphics?.Clear();
+                    if (runRecord != null)
+                        cell.Display.Record = runRecord;
+                }
+                catch (Exception ex)
+                {
+                    _logService?.Error(LogCategory.JOB, "System",
+                        string.Format("{0}: VisionPro 结果显示失败: {1}", station.Name, ex.Message));
+                }
+
+                UpdateVppOutputDisplay(result);
+            });
+
+            _logService?.Info(LogCategory.JOB, "System",
+                string.Format("{0}: 传统算法检测完成 → {1} ({2:F0}ms)",
+                    station.Name, result.VerdictDisplay, result.CycleTimeMs));
+        }
+
+        /// <summary>后台执行单工位 YOLO 推理，并将显示操作派发到 UI 线程。</summary>
+        private void RunContinuousYoloOnce(StationConfig station, ICogImage currentImage,
+            CancellationToken cancellationToken)
+        {
+            var yoloService = GetYoloService(station.Index);
+            if (yoloService == null || !yoloService.IsLoaded)
+            {
+                _logService?.Warn(LogCategory.SYSTEM, "System",
+                    string.Format("{0}: YOLO 模型未加载", station.Name));
+                return;
+            }
+
+            using (var bitmap = CogImageToBitmap(currentImage))
+            {
+                if (bitmap == null)
+                    return;
+
+                cancellationToken.ThrowIfCancellationRequested();
+                var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+                var detections = yoloService.Detect(bitmap);
+                stopwatch.Stop();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                var isOk = yoloService.IsOK(detections);
+                var result = new InspectionResult
+                {
+                    Verdict = isOk ? InspectionVerdict.OK : InspectionVerdict.NG,
+                    CycleTimeMs = stopwatch.Elapsed.TotalMilliseconds,
+                    RecipeName = _recipeService.CurrentRecipeName,
+                    JobName = "深度学习",
+                    StationIndex = station.Index,
+                    StationName = station.Name,
+                    YoloVerdict = isOk ? InspectionVerdict.OK : InspectionVerdict.NG,
+                    YoloCycleTimeMs = stopwatch.Elapsed.TotalMilliseconds,
+                    YoloDetectionCount = detections.Count,
+                    YoloDefectTypes = detections.Where(d => !yoloService.NonDefectClassNames.Contains(d.ClassName))
+                        .Select(d => d.ClassName).Distinct().ToList(),
+                    YoloDetections = detections,
+                    YoloModelVersion = yoloService.ModelVersion,
+                    YoloConfThreshold = yoloService.ConfThreshold,
+                };
+
+                PublishInspectionResult(station, result);
+                var drawn = yoloService.DrawDetections(bitmap, detections);
+                if (drawn != null)
+                {
+                    string imageDirectory = GetImageSaveRoot("效果图");
+                    System.IO.Directory.CreateDirectory(imageDirectory);
+                    string fileName = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_yolo.png";
+                    string imagePath = System.IO.Path.Combine(imageDirectory, fileName);
+                    drawn.Save(imagePath, System.Drawing.Imaging.ImageFormat.Png);
+                    result.YoloResultImagePath = imagePath;
+                }
+
+                _statisticsManager.RecordYoloResult(result);
+
+                RunOnUi(() =>
+                {
+                    if (!_stationCells.TryGetValue(station.Index, out var cell))
+                        return;
+
+                    try
+                    {
+                        // CogRecordDisplay 为 ActiveX 控件，只能在 UI 线程访问。
+                        cell.Display.InteractiveGraphics?.Clear();
+                        cell.Display.Record = null;
+                        cell.Display.Image = drawn == null
+                            ? currentImage
+                            : new Cognex.VisionPro.CogImage24PlanarColor(drawn);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logService?.Error(LogCategory.JOB, "System",
+                            string.Format("{0}: YOLO 结果显示失败: {1}", station.Name, ex.Message));
+                    }
+
+                    UpdateVppOutputDisplay(result);
+                });
+
+                _logService?.Info(LogCategory.JOB, "System",
+                    string.Format("{0}: 深度学习检测完成 → {1}, 检出{2}个目标 ({3:F0}ms)",
+                        station.Name, result.VerdictDisplay,
+                        result.YoloDetectionCount, result.YoloCycleTimeMs));
+            }
+        }
+
+        /// <summary>
         /// VisionPro 管线（可指定工位参数，不传则用默认工位）
         /// </summary>
         private void RunVisionProOnce(VisionService vs = null, ICogImage currentImage = null,
@@ -1899,12 +2155,10 @@ namespace VisionInspection.Views
             _ftpService.UploadAsync(imgPath, (success, msg) => { });
         }
 
-        private System.Windows.Threading.DispatcherTimer _runTimer;
-
         private void StartContinuousRun()
         {
             _logService?.Info(LogCategory.SYSTEM, "System", "用户操作: 连续运行 开始");
-            if (_isRunning) return;
+            if (_isRunning || _inspectionScheduler.IsRunning) return;
 
             // 根据检测模式检查前置条件（仅检查是否至少有一个匹配的工位可用）
             var stationsToRun = _appSettings.DetectionMode == DetectionMode.Hybrid
@@ -1916,15 +2170,14 @@ namespace VisionInspection.Views
                 return;
             }
 
-            _isRunning = true;
-            _runTimer = new System.Windows.Threading.DispatcherTimer();
-            _runTimer.Interval = TimeSpan.FromMilliseconds(_appSettings.SimulationIntervalMs);
-            _runTimer.Tick += (s2, ev2) =>
+            var interval = TimeSpan.FromMilliseconds(Math.Max(_appSettings.SimulationIntervalMs, 1));
+            if (!_inspectionScheduler.Start(RunContinuousCycle, interval))
             {
-                if (!_isRunning) { _runTimer.Stop(); return; }
-                RunOnce(); // 根据当前检测模式自动分发
-            };
-            _runTimer.Start();
+                _logService?.Warn(LogCategory.SYSTEM, "System", "连续检测任务正在停止，请稍后再试");
+                return;
+            }
+
+            _isRunning = true;
 
             _logService.Info(LogCategory.SYSTEM, "System", string.Format("连续运行开始 ({0})",
                 DetectionModeDisplayName(_appSettings.DetectionMode)));
@@ -1933,11 +2186,11 @@ namespace VisionInspection.Views
         private void StopContinuousRun()
         {
             _logService?.Info(LogCategory.SYSTEM, "System", "用户操作: 连续运行 停止");
-            if (!_isRunning) return;
+            if (!_isRunning && !_inspectionScheduler.IsRunning) return;
             _isRunning = false;
-            _runTimer?.Stop();
+            _inspectionScheduler.StopAsync();
             _simImageService.StopPlayback();
-            _logService.Info(LogCategory.SYSTEM, "System", "连续运行停止");
+            _logService.Info(LogCategory.SYSTEM, "System", "连续运行正在停止");
         }
 
         /// <summary>
