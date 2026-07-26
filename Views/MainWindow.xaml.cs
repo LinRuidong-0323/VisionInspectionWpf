@@ -1143,9 +1143,6 @@ namespace VisionInspection.Views
                 }
                 _stationCells.Clear();
 
-                // ---- 释放操作员窗口的 CogRecordDisplay ----
-                try { _operatorDisplay?.Dispose(); } catch { }
-                _operatorDisplay = null;
 
                 // ---- 释放 VPP 编辑器窗口 ----
                 try { _editorForm?.Dispose(); } catch { }
@@ -1408,7 +1405,6 @@ namespace VisionInspection.Views
             ShowUnlockDialog();
         }
         private void MenuUserChPwd_Click(object s, RoutedEventArgs e) { _logService?.Info(LogCategory.SYSTEM, "System", "用户操作: 修改密码"); ChangePassword(); }
-        private void MenuOperatorView_Click(object s, RoutedEventArgs e) { _logService?.Info(LogCategory.SYSTEM, "System", "用户操作: 打开操作员窗口"); ShowOperatorView(); }
         private void MenuSettings_Click(object s, RoutedEventArgs e)
         {
             var dlg = new SettingsWindow(_appSettings) { Owner = this };
@@ -1965,7 +1961,6 @@ namespace VisionInspection.Views
                         resultDir, _appSettings.ResultImageFormat);
                 }
                 TryFtpUpload(result.Verdict);
-                RefreshOperatorWindow();
             }
         }
 
@@ -2098,23 +2093,6 @@ namespace VisionInspection.Views
             string imgPath = System.IO.Path.Combine(imageDir,
                 string.Format("{0}_{1}_{2}.png", time, verdict == InspectionVerdict.OK ? "OK" : "NG", safeName));
             _ftpService.UploadAsync(imgPath, (success, msg) => { });
-        }
-
-        /// <summary>
-        /// 刷新操作员窗口
-        /// </summary>
-        private void RefreshOperatorWindow()
-        {
-            if (_operatorDisplay == null) return;
-            try
-            {
-                var lastRecord = _visionService.GetLastRunRecord();
-                if (lastRecord != null)
-                    _operatorDisplay.Record = lastRecord;
-                else if (_simImageService.CurrentImage != null)
-                    _operatorDisplay.Image = _simImageService.CurrentImage;
-            }
-            catch { }
         }
 
         private System.Windows.Threading.DispatcherTimer _runTimer;
@@ -2726,101 +2704,6 @@ namespace VisionInspection.Views
             grid.Children.Add(btnClear);
             win.Content = grid;
             win.Show();
-        }
-
-        // ================================================================
-        // 自定义运行界面（操作员窗口）
-        // ================================================================
-        private CogRecordDisplay _operatorDisplay;
-
-        private void ShowOperatorView()
-        {
-            try
-            {
-                // 如果已存在旧窗口，关闭它
-                if (_operatorDisplay != null)
-                {
-                    _operatorDisplay = null;
-                }
-
-                var win = new Window
-                {
-                    Title = "运行界面 - VisionInspection",
-                    Owner = this,
-                    Width = 900, Height = 650,
-                    WindowStartupLocation = WindowStartupLocation.CenterScreen,
-                    WindowStyle = WindowStyle.SingleBorderWindow
-                };
-                win.Closed += (s2, ev2) => _operatorDisplay = null;
-
-                var grid = new Grid { Margin = new Thickness(4) };
-                grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-                var imageHost = new WindowsFormsHost();
-                _operatorDisplay = new CogRecordDisplay();
-                _operatorDisplay.Dock = System.Windows.Forms.DockStyle.Fill;
-                imageHost.Child = _operatorDisplay;
-                Grid.SetRow(imageHost, 0);
-
-                // 等 Handle 创建后再设置 ActiveX 属性和图像
-                _operatorDisplay.HandleCreated += (s3, ev3) =>
-                {
-                    _operatorDisplay.AutoFit = true;
-                    if (_simImageService.CurrentImage != null)
-                        _operatorDisplay.Image = _simImageService.CurrentImage;
-                };
-
-                var statPanel = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 6, 0, 0)
-                };
-                var txtOk = new TextBlock { Text = "OK: " + _resultService.OkCount, FontSize = 16, FontWeight = FontWeights.Bold, Foreground = Brushes.Green, Margin = new Thickness(10, 0, 10, 0) };
-                var txtNg = new TextBlock { Text = "NG: " + _resultService.NgCount, FontSize = 16, FontWeight = FontWeights.Bold, Foreground = Brushes.Red, Margin = new Thickness(10, 0, 10, 0) };
-                statPanel.Children.Add(txtOk);
-                statPanel.Children.Add(txtNg);
-                Grid.SetRow(statPanel, 1);
-
-                var btnPanel = new StackPanel
-                {
-                    Orientation = Orientation.Horizontal,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    Margin = new Thickness(0, 6, 0, 8)
-                };
-                var btnRun = new Button { Content = "▶ 运行一次", Width = 100, Height = 32, Background = Brushes.Green, Foreground = Brushes.White, FontWeight = FontWeights.Bold };
-                btnRun.Click += (s2, ev2) =>
-                {
-                    try
-                    {
-                        RunOnce();
-                        txtOk.Text = "OK: " + _resultService.OkCount;
-                        txtNg.Text = "NG: " + _resultService.NgCount;
-                        var record = _visionService.GetLastRunRecord();
-                        if (record != null) _operatorDisplay.Record = record;
-                        else if (_simImageService.CurrentImage != null) _operatorDisplay.Image = _simImageService.CurrentImage;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logService.Error(LogCategory.SYSTEM, "System", "操作员窗口运行失败: " + ex.Message);
-                    }
-                };
-                btnPanel.Children.Add(btnRun);
-                Grid.SetRow(btnPanel, 2);
-
-                grid.Children.Add(imageHost);
-                grid.Children.Add(statPanel);
-                grid.Children.Add(btnPanel);
-                win.Content = grid;
-                win.Show();
-                win.Activate();
-            }
-            catch (Exception ex)
-            {
-                _logService.Error(LogCategory.SYSTEM, "System", "打开运行界面失败: " + ex.Message);
-            }
         }
 
         private bool CheckEngineer()

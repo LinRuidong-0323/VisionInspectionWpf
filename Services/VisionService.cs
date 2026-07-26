@@ -320,16 +320,14 @@ namespace VisionInspection.Services
                 // 判断结果：检查是否有输出变量 "Accept" 或 "Result"（VPP 输出端子）
                 if (!alreadyFailed)
                 {
-                    if (result.Variables.TryGetValue("O.Accept", out var acceptObj)
-                        || result.Variables.TryGetValue("I.Accept", out acceptObj))
-                    {
-                        result.Verdict = Convert.ToBoolean(acceptObj) ? InspectionVerdict.OK : InspectionVerdict.NG;
-                    }
-                    else if (result.Variables.TryGetValue("O.Result", out var resultObj)
-                        || result.Variables.TryGetValue("I.Result", out resultObj))
-                    {
-                        string rs = resultObj?.ToString() ?? "";
-                        result.Verdict = (rs == "1" || rs.Equals("OK", StringComparison.OrdinalIgnoreCase) || rs.Equals("True", StringComparison.OrdinalIgnoreCase))
+                if (TryGetOutputVariable(result.Variables, "Accept", out var acceptObj))
+                {
+                    result.Verdict = Convert.ToBoolean(acceptObj) ? InspectionVerdict.OK : InspectionVerdict.NG;
+                }
+                else if (TryGetOutputVariable(result.Variables, "Result", out var resultObj))
+                {
+                    string rs = resultObj?.ToString() ?? "";
+                    result.Verdict = (rs == "1" || rs.Equals("OK", StringComparison.OrdinalIgnoreCase) || rs.Equals("True", StringComparison.OrdinalIgnoreCase))
                             ? InspectionVerdict.OK : InspectionVerdict.NG;
                     }
                     else
@@ -351,6 +349,21 @@ namespace VisionInspection.Services
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// 读取 ToolBlock 输出变量：当前版本使用 O. 前缀，旧版结果字典可能使用无前缀名称。
+        /// 不读取 I. 前缀，避免把输入参数误判为检测结果。
+        /// </summary>
+        private static bool TryGetOutputVariable(
+            IDictionary<string, object> variables,
+            string variableName,
+            out object value)
+        {
+            if (variables.TryGetValue("O." + variableName, out value))
+                return true;
+
+            return variables.TryGetValue(variableName, out value);
         }
 
         public Dictionary<string, object> GetToolBlockVariables()

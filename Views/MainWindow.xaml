@@ -60,7 +60,6 @@
                 <MenuItem Header="系统设置(_T)..." Click="MenuSettings_Click"/>
             </MenuItem>
             <MenuItem Header="帮助(_H)">
-                <MenuItem Header="运行界面(_R)..." Click="MenuOperatorView_Click"/>
                 <MenuItem Header="关于(_A)..." Click="MenuHelpAbout_Click"/>
             </MenuItem>
         </Menu>
