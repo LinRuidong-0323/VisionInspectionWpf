@@ -11,6 +11,7 @@ using System.Windows.Media;
 using Cognex.VisionPro;
 using Cognex.VisionPro.Display;
 using VisionInspection.Data;
+using VisionInspection.Managers;
 using VisionInspection.Models;
 using VisionInspection.Services;
 
@@ -41,9 +42,11 @@ namespace VisionInspection.Views
         private AppSettings _appSettings;
 
         // ============ 多工位 ============
-        private Dictionary<int, VisionService> _visionServices = new Dictionary<int, VisionService>();
-        private Dictionary<int, YoloService> _yoloServices = new Dictionary<int, YoloService>();
         private Dictionary<int, StationCellInfo> _stationCells = new Dictionary<int, StationCellInfo>();
+        private InspectionManager _inspectionManager;
+        private CommunicationManager _communicationManager;
+        private ImageManager _imageManager;
+        private StatisticsManager _statisticsManager;
 
         // ============ VisionPro 控件 ============
         private CogRecordDisplay _cogDisplay;  // 兼容旧代码，指向第一个工位的 Display
@@ -57,8 +60,6 @@ namespace VisionInspection.Views
         private ObservableCollection<LogRow> _logRows = new ObservableCollection<LogRow>();
         private bool _logPaused;
         private bool _filterInfo = true, _filterWarn = true, _filterError = true, _filterDebug = false;
-        private bool _saveImageEnabled = true;
-        private bool _saveRawImage = true;
 
         // ============ 状态 ============
         private bool _isRunning;
@@ -68,12 +69,6 @@ namespace VisionInspection.Views
         private string _lastFolderPath;
         private readonly List<string> _notifications = new List<string>();
         private System.Timers.Timer _lockTimer;
-
-        // ============ YOLO 统计累加 ============
-        private int _yoloOkCount;
-        private int _yoloNgCount;
-        private double _lastYoloCycleTimeMs;
-        private string _lastYoloDefectTypes = "--";
 
         // ============ VPP 编辑器跟踪 ============
         private VisionService _editingVisionService;  // 当前正在编辑的 VisionService（修复保存到错误工位的 Bug）
@@ -85,35 +80,19 @@ namespace VisionInspection.Views
         /// <summary>获取指定工位的 VisionService，如不存在则自动创建并加载工位 VPP</summary>
         private VisionService GetVisionService(int stationIndex)
         {
-            if (!_visionServices.TryGetValue(stationIndex, out var svc))
+            var svc = _inspectionManager.GetVisionService(stationIndex);
+            if (stationIndex == 0 && !ReferenceEquals(_visionService, svc))
             {
-                svc = new VisionService(_logService);
-                _visionServices[stationIndex] = svc;
-
-                // 加载该工位的 VPP（Recipes/{工位名}/DefaultJob.vpp）
-                var station = _appSettings.Stations?.Find(s => s.Index == stationIndex);
-                string vppPath = GetStationVppPath(station);
-                try
+                _visionService = svc;
+                svc.OnJobChanged += () => Dispatcher.BeginInvoke(new Action(() =>
                 {
-                    svc.EnsureDefaultJob(vppPath);
-                }
-                catch { }
-
-                // 同步事件到默认的 _visionService（保持兼容）
-                if (stationIndex == 0)
-                {
-                    _visionService = svc;
-                    svc.OnJobChanged += () =>
-                        Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            StsJob.Text = "VPP: " + svc.CurrentJobName;
-                            if (_editorForm != null && !_editorForm.IsDisposed)
-                            {
-                                _editorForm.UpdateToolBlock(svc.GetToolBlock());
-                                StsJob.Text = "VPP: " + svc.CurrentJobName;
-                            }
-                        }));
-                }
+                    StsJob.Text = "VPP: " + svc.CurrentJobName;
+                    if (_editorForm != null && !_editorForm.IsDisposed)
+                    {
+                        _editorForm.UpdateToolBlock(svc.GetToolBlock());
+                        StsJob.Text = "VPP: " + svc.CurrentJobName;
+                    }
+                }));
             }
             return svc;
         }
@@ -121,141 +100,45 @@ namespace VisionInspection.Views
         /// <summary>获取指定工位的 YoloService，如不存在则自动创建并加载该工位模型</summary>
         private YoloService GetYoloService(int stationIndex)
         {
-            if (!_yoloServices.TryGetValue(stationIndex, out var svc))
-            {
-                svc = new YoloService(_logService);
-                _yoloServices[stationIndex] = svc;
-
-                var station = _appSettings.Stations?.Find(s => s.Index == stationIndex);
-                string modelPath = GetStationModelPath(station);
-                svc.LoadModel(modelPath);
-
-                // 从 StationConfig 恢复持久化的 YOLO 参数
-                if (station != null)
-                {
-                    svc.UseLiangpinMode = station.UseLiangpinMode;
-                    svc.LiangpinThreshold = station.LiangpinThreshold;
-                    if (station.ClassThresholds != null)
-                        foreach (var kv in station.ClassThresholds)
-                            svc.SetClassThreshold(kv.Key, kv.Value);
-                    if (station.ClassMaxCounts != null)
-                        foreach (var kv in station.ClassMaxCounts)
-                            svc.SetClassMaxCount(kv.Key, kv.Value);
-                }
-
-                if (stationIndex == 0)
-                    _yoloService = svc;
-            }
+            var svc = _inspectionManager.GetYoloService(stationIndex);
+            if (stationIndex == 0) _yoloService = svc;
             return svc;
         }
 
         /// <summary>当前配方下某工位的目录</summary>
         private string GetStationDir(StationConfig station)
         {
-            string recipe = _recipeService.CurrentRecipeName;
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Recipe", recipe, station?.Name ?? "未知");
+            return _inspectionManager.GetStationDir(station);
         }
 
         /// <summary>获取工位模型路径: Recipe/{配方}/{工位}/*.onnx（多个选最新）</summary>
         private string GetStationModelPath(StationConfig station)
         {
-            if (station == null) return GetDefaultModelPath();
-            string dir = GetStationDir(station);
-            string found = RecipeService.FindOnnxFile(dir);
-            return found ?? GetDefaultModelPath();
+            return _inspectionManager.GetStationModelPath(station);
         }
 
         /// <summary>获取工位 VPP 路径: Recipe/{配方}/{工位}/*.vpp（多个选最新）</summary>
         private string GetStationVppPath(StationConfig station)
         {
-            if (station == null) return _recipeService.EnsureDefaultVpp();
-            string dir = GetStationDir(station);
-            string found = RecipeService.FindVppFile(dir);
-            if (!string.IsNullOrEmpty(found)) return found;
-            return _recipeService.EnsureDefaultVpp();
+            return _inspectionManager.GetStationVppPath(station);
         }
 
         /// <summary>获取全局默认模型路径</summary>
         private string GetDefaultModelPath()
         {
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Models", "best.onnx");
+            return _inspectionManager.GetDefaultModelPath();
         }
 
         /// <summary>确保工位配方文件夹存在: Recipe/{当前配方}/{工位名}/</summary>
         private void EnsureStationRecipe(StationConfig station)
         {
-            if (station == null) return;
-            string dir = GetStationDir(station);
-            try
-            {
-                if (!Directory.Exists(dir))
-                {
-                    Directory.CreateDirectory(dir);
-                    _logService?.Info(LogCategory.SYSTEM, "System",
-                        string.Format("创建工位配方目录: {0}", dir));
-                }
-
-                // 如果目录下没有任何 .vpp 文件，复制默认模板（用工位名作为文件名前缀）
-                string foundVpp = RecipeService.FindVppFile(dir);
-                if (string.IsNullOrEmpty(foundVpp))
-                {
-                    string defaultVpp = _recipeService.EnsureDefaultVpp();
-                    if (File.Exists(defaultVpp))
-                    {
-                        // 用工位名做前缀，如 "工位1_DefaultJob.vpp"，区分不同工位
-                        string safeName = SanitizeFileName(station.Name);
-                        string destVpp = Path.Combine(dir, safeName + "_DefaultJob.vpp");
-                        File.Copy(defaultVpp, destVpp, false);
-                        _logService?.Info(LogCategory.SYSTEM, "System",
-                            string.Format("已复制默认 VPP 到: {0}", destVpp));
-                    }
-                }
-
-                // 如果目录下没有任何 .onnx 文件，复制默认模型（用前缀区分）
-                string foundOnnx = RecipeService.FindOnnxFile(dir);
-                if (string.IsNullOrEmpty(foundOnnx))
-                {
-                    string defaultModel = GetDefaultModelPath();
-                    if (File.Exists(defaultModel))
-                    {
-                        string safeName = SanitizeFileName(station.Name);
-                        string destModel = Path.Combine(dir, safeName + "_best.onnx");
-                        File.Copy(defaultModel, destModel, false);
-                        _logService?.Info(LogCategory.SYSTEM, "System",
-                            string.Format("已复制默认模型到: {0}", destModel));
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logService?.Error(LogCategory.SYSTEM, "System",
-                    string.Format("创建工位配方失败 [{0}]: {1}", station.Name, ex.Message));
-            }
+            _inspectionManager.EnsureStationRecipe(station);
         }
 
         /// <summary>重命名工位文件夹（在所有配方目录下执行）</summary>
         private void RenameStationFolder(string oldName, string newName)
         {
-            if (string.IsNullOrEmpty(oldName) || string.IsNullOrEmpty(newName) || oldName == newName)
-                return;
-            string baseDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Recipe");
-            try
-            {
-                foreach (var recipeDir in Directory.GetDirectories(baseDir))
-                {
-                    string oldDir = Path.Combine(recipeDir, oldName);
-                    string newDir = Path.Combine(recipeDir, newName);
-                    if (Directory.Exists(oldDir) && !Directory.Exists(newDir))
-                        Directory.Move(oldDir, newDir);
-                }
-                _logService?.Info(LogCategory.SYSTEM, "System",
-                    string.Format("工位文件夹已重命名: {0} → {1}", oldName, newName));
-            }
-            catch (Exception ex)
-            {
-                _logService?.Warn(LogCategory.SYSTEM, "System",
-                    string.Format("重命名工位文件夹失败: {0}", ex.Message));
-            }
+            _inspectionManager.RenameStationFolder(oldName, newName);
         }
 
         // ================================================================
@@ -623,19 +506,7 @@ namespace VisionInspection.Views
                 _stationCells.Remove(index);
             }
 
-            // 释放 VisionService
-            if (_visionServices.TryGetValue(index, out var vs))
-            {
-                vs.Dispose();
-                _visionServices.Remove(index);
-            }
-
-            // 释放 YoloService
-            if (_yoloServices.TryGetValue(index, out var ys))
-            {
-                ys.Dispose();
-                _yoloServices.Remove(index);
-            }
+            _inspectionManager.RemoveStationServices(index);
 
             // 移除配置
             _appSettings.Stations.RemoveAll(s => s.Index == index);
@@ -644,11 +515,8 @@ namespace VisionInspection.Views
             for (int i = 0; i < _appSettings.Stations.Count; i++)
                 _appSettings.Stations[i].Index = i;
 
-            // ★ 关键修复：清除所有服务字典（索引已变，旧服务必须释放重建）
-            foreach (var kv in _visionServices) kv.Value.Dispose();
-            foreach (var kv in _yoloServices) kv.Value.Dispose();
-            _visionServices.Clear();
-            _yoloServices.Clear();
+            // 索引已变，旧检测服务必须释放并按新索引重建。
+            _inspectionManager.ResetServices();
             // 清除兼容引用，强制 RebuildStationGrid 后重新创建
             _visionService = null;
             _yoloService = null;
@@ -801,10 +669,7 @@ namespace VisionInspection.Views
         private void RefreshStationDisplay()
         {
             // 释放旧服务
-            foreach (var vs in _visionServices.Values) vs.Dispose();
-            foreach (var ys in _yoloServices.Values) ys.Dispose();
-            _visionServices.Clear();
-            _yoloServices.Clear();
+            _inspectionManager.ResetServices();
             // 重建
             RebuildStationGrid();
         }
@@ -908,8 +773,7 @@ namespace VisionInspection.Views
             LoadAppSettings();
             InitializeServices();
             WireEvents();
-            _saveImageEnabled = _appSettings.ImageSaveEnabled;
-            _saveRawImage = _appSettings.RawImageEnabled;
+            _imageManager.SyncSettings();
             RunCleanup(); // 启动时执行一次清理
         }
 
@@ -924,10 +788,13 @@ namespace VisionInspection.Views
             _db = new DatabaseHelper(Path.Combine(basePath, "Data", "vision_data.db"));
             _userService = new UserService(_logService, _appSettings.AutoLockTimeoutSec);
             _recipeService = new RecipeService(basePath, _logService);  // 必须在 GetVisionService 之前，VPP 加载需要 recipe
+            _inspectionManager = new InspectionManager(_logService, _recipeService, _appSettings);
+            _imageManager = new ImageManager(_appSettings);
             _visionService = GetVisionService(0);  // 默认工位的 VisionService
             _simImageService = new SimulationImageService(_logService);
             _systemMonitor = new SystemMonitorService(1000);
             _resultService = new InspectionResultService(_db, _logService);
+            _statisticsManager = new StatisticsManager(_resultService);
             _csvExportService = new CsvExportService(_db, _logService);
             _cameraService = new CameraService(_logService);
             _cameraService.SetConfig(_appSettings.CameraConfig ?? new CameraConfig());
@@ -939,28 +806,11 @@ namespace VisionInspection.Views
             _modbusService = new ModbusService(_logService, modbusCfg);
             _plcResultWriterService = new PlcResultWriterService(_modbusService, modbusCfg, _logService);
 
-            _tcpConfig = new TcpConfig
-            {
-                Role = TcpRole.Server,
-                IPAddress = "127.0.0.1",
-                Port = 2000,
-                TimeoutMs = 3000,
-                ByteOrder = ByteOrder.BigEndian,
-                Encoding = "ASCII",
-                AutoReplyEnabled = true,
-                AutoReplyMessage = "{Result}"
-            };
-            _tcpService = new TcpCommunicationService(_logService, _tcpConfig);
-
-            _serialConfig = new SerialConfig
-            {
-                PortName = "COM1",
-                BaudRate = 115200,
-                DataBits = 8,
-                StopBits = System.IO.Ports.StopBits.One,
-                Parity = System.IO.Ports.Parity.None
-            };
-            _serialService = new SerialCommunicationService(_logService, _serialConfig);
+            _communicationManager = new CommunicationManager(_logService);
+            _tcpConfig = _communicationManager.TcpConfig;
+            _tcpService = _communicationManager.TcpService;
+            _serialConfig = _communicationManager.SerialConfig;
+            _serialService = _communicationManager.SerialService;
 
             var lightCfg = _appSettings.LightConfig ?? new LightConfig();
             _lightService = new LightService(_logService, lightCfg);
@@ -1033,27 +883,21 @@ namespace VisionInspection.Views
                 Dispatcher.BeginInvoke(new Action(() => RefreshAllStationDisplays(img)));
             };
 
-            _visionService.OnJobChanged += () =>
-                Dispatcher.BeginInvoke(new Action(() =>
-                {
-                    StsJob.Text = "VPP: " + _visionService.CurrentJobName;
-                    // 更新独立编辑器窗口
-                    if (_editorForm != null && !_editorForm.IsDisposed)
-                    {
-                        _editorForm.UpdateToolBlock(_visionService.GetToolBlock());
-                        StsJob.Text = "VPP: " + _visionService.CurrentJobName;
-                    }
-                }));
-
             // TCP 状态
-            _tcpService.OnStatusChanged += running =>
+            _communicationManager.TcpStatusChanged += running =>
                 Dispatcher.BeginInvoke(new Action(() =>
                     StsTcp.Text = running ? "  TCP: 已连接  " : "  TCP: 未连接  "));
+            _communicationManager.TcpError += errMsg =>
+                Dispatcher.BeginInvoke(new Action(() =>
+                    _logService.Error(LogCategory.TCP, "System", "TCP 错误: " + errMsg)));
 
             // 串口状态
-            _serialService.OnStatusChanged += running =>
+            _communicationManager.SerialStatusChanged += running =>
                 Dispatcher.BeginInvoke(new Action(() =>
                     StsSerial.Text = running ? "  COM: 已连接  " : "  COM: 未连接  "));
+            _communicationManager.SerialError += errMsg =>
+                Dispatcher.BeginInvoke(new Action(() =>
+                    _logService.Error(LogCategory.COM, "System", "串口错误: " + errMsg)));
 
             // 用户
             _userService.OnUserLogin += user =>
@@ -1127,8 +971,7 @@ namespace VisionInspection.Views
                 _cameraService?.Dispose();
                 _modbusService?.Dispose();
                 _lightService?.Dispose();
-                _tcpService?.Stop();
-                _serialService?.Dispose();
+                _communicationManager?.Dispose();
                 _systemMonitor?.Dispose();
                 _lockTimer?.Stop();
                 _lockTimer?.Dispose();
@@ -1144,6 +987,7 @@ namespace VisionInspection.Views
                     catch { }
                 }
                 _stationCells.Clear();
+                _inspectionManager?.Dispose();
 
 
                 // ---- 释放 VPP 编辑器窗口 ----
@@ -1250,11 +1094,7 @@ namespace VisionInspection.Views
                         string today = DateTime.Now.ToString("yyyy-MM-dd");
                         if (_appSettings.LastCounterResetDate != today)
                         {
-                            _resultService?.ResetCounters();
-                            _yoloOkCount = 0;
-                            _yoloNgCount = 0;
-                            _lastYoloCycleTimeMs = 0;
-                            _lastYoloDefectTypes = "--";
+                            _statisticsManager?.Reset();
                             _appSettings.LastCounterResetDate = today;
                             SaveAppSettings();
                             RefreshStatistics();
@@ -1413,8 +1253,7 @@ namespace VisionInspection.Views
             if (dlg.ShowDialog() == true)
             {
                 // 同步存图开关
-                _saveImageEnabled = _appSettings.ImageSaveEnabled;
-                _saveRawImage = _appSettings.RawImageEnabled;
+                _imageManager.SyncSettings();
                 // 更新日志服务保留天数
                 _logService.UpdateRetention(_appSettings.LogRetentionDays, _appSettings.LogMaxFileSizeMB);
                 // 持久化设置
@@ -1706,13 +1545,7 @@ namespace VisionInspection.Views
         /// </summary>
         private bool ShouldSaveImage(InspectionVerdict verdict)
         {
-            if (!_saveImageEnabled) return false;
-            switch (_appSettings.ImageSaveCondition)
-            {
-                case "OK": return verdict == InspectionVerdict.OK;
-                case "NG": return verdict == InspectionVerdict.NG;
-                default: return true; // "All"
-            }
+            return _imageManager.ShouldSaveImage(verdict);
         }
 
         // ================================================================
@@ -1741,70 +1574,24 @@ namespace VisionInspection.Views
         /// <summary>获取图像存储根路径（根据在线/离线模式区分）</summary>
         private string GetImageSaveRoot(string subType)
         {
-            string modeDir = _appSettings.RunMode == RunMode.Online ? "在线模式" : "离线模式";
-            string dateDir = DateTime.Now.ToString("yyyyMMdd");
-            return System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-                "Image", modeDir, dateDir, subType);
+            return _imageManager.GetImageSaveRoot(subType);
         }
 
         /// <summary>是否应该保存效果图（综合在线/离线模式判断）</summary>
         private bool ShouldSaveImageByMode(InspectionVerdict verdict, bool isModuleRun = false)
         {
-            // 模块运行按钮不存储效果图
-            if (isModuleRun) return false;
-
-            if (_appSettings.RunMode == RunMode.Online)
-            {
-                // 在线模式：按现有开关和条件判断
-                return ShouldSaveImage(verdict);
-            }
-            else
-            {
-                // 离线模式：仅当离线开关打开且满足保存条件
-                if (!_appSettings.OfflineResultImageEnabled) return false;
-                switch (_appSettings.ImageSaveCondition)
-                {
-                    case "OK": return verdict == InspectionVerdict.OK;
-                    case "NG": return verdict == InspectionVerdict.NG;
-                    default: return true; // "All"
-                }
-            }
+            return _imageManager.ShouldSaveImageByMode(verdict, isModuleRun);
         }
 
         /// <summary>是否应该保存原图（仅在线模式）</summary>
         private bool ShouldSaveRawImageByMode()
         {
-            // 原图仅在线模式存储
-            if (_appSettings.RunMode != RunMode.Online) return false;
-            return _saveRawImage;
+            return _imageManager.ShouldSaveRawImageByMode();
         }
 
         private void SaveRawImageAsync(ICogImage image, string fileName)
         {
-            var capturedImage = image;
-            var capturedFileName = fileName;
-            var format = _appSettings.RawImageFormat;
-            System.Threading.Tasks.Task.Run(() =>
-            {
-                try
-                {
-                    string rawDir = GetImageSaveRoot("原图");
-                    System.IO.Directory.CreateDirectory(rawDir);
-                    string time = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-                    string safeName = System.IO.Path.GetFileNameWithoutExtension(capturedFileName ?? "unknown");
-                    string ext = format;
-                    string savePath = System.IO.Path.Combine(rawDir,
-                        string.Format("{0}_{1}.{2}", time, safeName, ext));
-
-                    // 使用 CogImageFileTool 按指定格式保存
-                    var imgFile = new Cognex.VisionPro.ImageFile.CogImageFileTool();
-                    imgFile.Operator.Open(savePath, Cognex.VisionPro.ImageFile.CogImageFileModeConstants.Write);
-                    imgFile.InputImage = capturedImage;
-                    imgFile.Run();
-                    imgFile.Dispose();
-                }
-                catch { }
-            });
+            _imageManager.SaveRawImageAsync(image, fileName);
         }
 
         /// <summary>
@@ -2073,11 +1860,7 @@ namespace VisionInspection.Views
                 }
 
                 // 更新 YOLO 统计累加
-                if (result.YoloVerdict == InspectionVerdict.OK) _yoloOkCount++;
-                else _yoloNgCount++;
-                _lastYoloCycleTimeMs = result.YoloCycleTimeMs;
-                _lastYoloDefectTypes = result.YoloDefectTypes.Count > 0
-                    ? string.Join(",", result.YoloDefectTypes) : "--";
+                _statisticsManager.RecordYoloResult(result);
 
                 UpdateVppOutputDisplay(result);
 
@@ -2101,7 +1884,7 @@ namespace VisionInspection.Views
         private void TryFtpUpload(InspectionVerdict verdict)
         {
             var ftpConfig = _appSettings.FtpConfig;
-            if (ftpConfig == null || !ftpConfig.AutoUpload || !_saveImageEnabled) return;
+            if (ftpConfig == null || !ftpConfig.AutoUpload || !_imageManager.SaveImageEnabled) return;
 
             bool shouldUpload = ftpConfig.AutoUploadCondition == "All"
                 || (ftpConfig.AutoUploadCondition == "OK" && verdict == InspectionVerdict.OK)
@@ -2330,7 +2113,6 @@ namespace VisionInspection.Views
             if (_serialWindow == null) return;
             _serialWindow.ReconfigureAndStart = (portName, baud, parity, dataBits, stopBits, enc) =>
             {
-                _serialService.Stop();
                 var cfg = new SerialConfig
                 {
                     PortName = portName,
@@ -2340,18 +2122,12 @@ namespace VisionInspection.Views
                     StopBits = stopBits
                 };
                 _serialConfig = cfg;
-                _serialService = new SerialCommunicationService(_logService, cfg);
-                _serialService.OnStatusChanged += running =>
-                    Dispatcher.BeginInvoke(new Action(() =>
-                        StsSerial.Text = running ? "  COM: 已连接  " : "  COM: 未连接  "));
-                _serialService.OnError += errMsg =>
-                    Dispatcher.BeginInvoke(new Action(() =>
-                        _logService.Error(LogCategory.COM, "System", "串口错误: " + errMsg)));
+                _serialService = _communicationManager.ReconfigureSerial(cfg);
                 _logService.Info(LogCategory.SETTING, "System",
                     "串口已配置: " + portName + ", " + baud + "bps");
                 return _serialService;
             };
-            _serialWindow.StopService = () => _serialService.Stop();
+            _serialWindow.StopService = () => _communicationManager.StopSerial();
         }
 
         private void OpenTcp()
@@ -2374,7 +2150,6 @@ namespace VisionInspection.Views
                 timeout, startDelim, endDelim, separator,
                 autoReply, autoReplyMsg, autoReconnect, reconnectInterval, reconnectMax) =>
             {
-                _tcpService.Stop();
                 var cfg = new TcpConfig
                 {
                     Role = role == "Server" ? TcpRole.Server : TcpRole.Client,
@@ -2385,18 +2160,12 @@ namespace VisionInspection.Views
                     TimeoutMs = int.TryParse(timeout, out int to) ? to : 3000,
                 };
                 _tcpConfig = cfg;
-                _tcpService = new TcpCommunicationService(_logService, cfg);
-                _tcpService.OnStatusChanged += running =>
-                    Dispatcher.BeginInvoke(new Action(() =>
-                        StsTcp.Text = running ? "  TCP: 已连接  " : "  TCP: 未连接  "));
-                _tcpService.OnError += errMsg =>
-                    Dispatcher.BeginInvoke(new Action(() =>
-                        _logService.Error(LogCategory.TCP, "System", "TCP 错误: " + errMsg)));
+                _tcpService = _communicationManager.ReconfigureTcp(cfg);
                 _logService.Info(LogCategory.SETTING, "System",
                     "TCP 已启动: " + role + " " + ip + ":" + port);
                 return _tcpService;
             };
-            _tcpWindow.StopService = () => _tcpService.Stop();
+            _tcpWindow.StopService = () => _communicationManager.StopTcp();
         }
 
         // ================================================================
@@ -2546,11 +2315,11 @@ namespace VisionInspection.Views
             TxtStatCycle.Text = _resultService.LastCycleTimeMs.ToString("F1") + " ms";
 
             // YOLO 统计累加
-            TxtYoloOk.Text = _yoloOkCount.ToString();
-            TxtYoloNg.Text = _yoloNgCount.ToString();
-            TxtYoloTypes.Text = _lastYoloDefectTypes;
-            TxtYoloTime.Text = _lastYoloCycleTimeMs > 0
-                ? string.Format("{0:F1} ms", _lastYoloCycleTimeMs) : "--";
+            TxtYoloOk.Text = _statisticsManager.YoloOkCount.ToString();
+            TxtYoloNg.Text = _statisticsManager.YoloNgCount.ToString();
+            TxtYoloTypes.Text = _statisticsManager.LastYoloDefectTypes;
+            TxtYoloTime.Text = _statisticsManager.LastYoloCycleTimeMs > 0
+                ? string.Format("{0:F1} ms", _statisticsManager.LastYoloCycleTimeMs) : "--";
 
             UpdateStatsBarChart();
         }
@@ -2558,11 +2327,7 @@ namespace VisionInspection.Views
         private void BtnStatClear_Click(object s, RoutedEventArgs e)
         {
             _logService?.Info(LogCategory.SYSTEM, "System", "用户操作: 清除统计数据");
-            _resultService?.ResetCounters();
-            _yoloOkCount = 0;
-            _yoloNgCount = 0;
-            _lastYoloCycleTimeMs = 0;
-            _lastYoloDefectTypes = "--";
+            _statisticsManager?.Reset();
             UpdateStatsBarChart();
             RefreshStatistics();
             _logService.Info(LogCategory.SYSTEM, "System", "统计数据已清除");
