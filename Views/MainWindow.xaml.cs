@@ -42,6 +42,7 @@ namespace VisionInspection.Views
 
         // ============ 状态 ============
         private bool _isRunning;
+        private bool _isVisionProAvailable;
         private string _lastImagePath;
         private string _lastFolderPath;
         private System.Timers.Timer _lockTimer;
@@ -67,7 +68,20 @@ namespace VisionInspection.Views
             _logService = new LogService(basePath, _appSettings.LogMaxFileSizeMB, _appSettings.LogRetentionDays);
             _db = new DatabaseHelper(Path.Combine(basePath, "Data", "vision_data.db"));
             _userService = new UserService(_logService, _appSettings.AutoLockTimeoutSec);
-            _visionService = new VisionService(_logService);
+            
+            // Try to initialize VisionService, catch License errors
+            try
+            {
+                _visionService = new VisionService(_logService);
+                _isVisionProAvailable = true;
+            }
+            catch (Exception ex)
+            {
+                _logService.Warn(LogCategory.SYSTEM, "System", "VisionPro 初始化失败（可能缺少 License）: " + ex.Message);
+                _isVisionProAvailable = false;
+                _visionService = null;
+            }
+            
             _simImageService = new SimulationImageService(_logService);
             _recipeService = new RecipeService(basePath, _logService);
             _systemMonitor = new SystemMonitorService(1000);
@@ -203,13 +217,23 @@ namespace VisionInspection.Views
         private void OnLoaded()
         {
             // 注入 VisionPro CogRecordDisplay
-            _cogDisplay = new CogRecordDisplay();
-            _cogDisplay.Dock = System.Windows.Forms.DockStyle.Fill;
-            _cogDisplay.HandleCreated += (s2, ev2) =>
+            bool displayInitialized = false;
+            try
             {
-                _cogDisplay.AutoFit = true;
-            };
-            ImageHost.Child = _cogDisplay;
+                _cogDisplay = new CogRecordDisplay();
+                _cogDisplay.Dock = System.Windows.Forms.DockStyle.Fill;
+                _cogDisplay.HandleCreated += (s2, ev2) =>
+                {
+                    _cogDisplay.AutoFit = true;
+                };
+                ImageHost.Child = _cogDisplay;
+                displayInitialized = true;
+            }
+            catch (Exception ex)
+            {
+                _logService?.Warn(LogCategory.SYSTEM, "System", "无法初始化 VisionPro 显示控件: " + ex.Message);
+                _isVisionProAvailable = false;
+            }
 
             // 绑定日志 DataGrid
             LogGrid.ItemsSource = _logRows;
@@ -219,15 +243,35 @@ namespace VisionInspection.Views
             SetupEditorCallbacks();
             _editorForm.Hide();
 
-            // 加载默认 VPP
-            string vppPath = _recipeService.EnsureDefaultVpp();
-            _visionService.EnsureDefaultJob(vppPath);
+            // 加载默认 VPP (Only if VisionPro is available)
+            if (_isVisionProAvailable && _visionService != null)
+            {
+                try
+                {
+                    string vppPath = _recipeService.EnsureDefaultVpp();
+                    _visionService.EnsureDefaultJob(vppPath);
 
-            // 更新编辑器窗口的 ToolBlock
-            _editorForm.UpdateToolBlock(_visionService.GetToolBlock());
-            TxtEditorStatus.Text = "VPP 已加载 — 点击下方按钮打开编辑器";
-
-            RefreshRecipeDisplay();
+                    // 更新编辑器窗口的 ToolBlock
+                    _editorForm.UpdateToolBlock(_visionService.GetToolBlock());
+                    TxtEditorStatus.Text = "VPP 已加载 — 点击下方按钮打开编辑器";
+                }
+                catch (Exception ex)
+                {
+                    _logService?.Warn(LogCategory.JOB, "System", "VPP 加载失败: " + ex.Message);
+                    _isVisionProAvailable = false;
+                }
+            }
+            
+            if (!_isVisionProAvailable)
+            {
+                // VisionPro 不可用，进入降级模式
+                TxtEditorStatus.Text = "演示模式：VisionPro 功能已禁用，请加载图片";
+                UpdateUIBasedOnVisionProAvailability();
+            }
+            else
+            {
+                RefreshRecipeDisplay();
+            }
 
             // 锁定检查定时器
             _lockTimer = new System.Timers.Timer(5000);
@@ -243,7 +287,43 @@ namespace VisionInspection.Views
             _lockTimer.Start();
 
             _logService.Info(LogCategory.SYSTEM, "System",
-                "程序就绪 — 配方路径: " + _recipeService.CurrentRecipePath);
+                "程序就绪 — VisionPro 状态: " + (_isVisionProAvailable ? "已启用" : "未启用（演示模式）"));
+        }
+
+        /// <summary>
+        /// 根据 VisionPro 可用性更新 UI 状态
+        /// </summary>
+        private void UpdateUIBasedOnVisionProAvailability()
+        {
+            // 禁用所有依赖 VisionPro 的按钮
+            BtnRunOnce.IsEnabled = false;
+            BtnRunCont.IsEnabled = false;
+            BtnStop.IsEnabled = false;
+            BtnOpenEditor.IsEnabled = false;
+            
+            // 禁用菜单
+            MenuRunOnce.IsEnabled = false;
+            MenuRunCont.IsEnabled = false;
+            MenuStop.IsEnabled = false;
+            MenuToolEditor.IsEnabled = false;
+            MenuLoadVpp.IsEnabled = false;
+            MenuSaveVpp.IsEnabled = false;
+            MenuSaveVppAs.IsEnabled = false;
+            MenuVarMonitor.IsEnabled = false;
+            
+            // 更新状态栏
+            StsJob.Text = "VPP: 不可用 (演示模式)";
+            
+            // 显示提示
+            MessageBox.Show(
+                "未检测到有效的 VisionPro License 或组件。\n\n" +
+                "软件将以【演示模式】运行：\n" +
+                "- 支持：打开/查看本地图片\n" +
+                "- 禁用：VPP 作业加载、算法运行、工具块编辑\n\n" +
+                "如需完整功能，请安装合法的 VisionPro License。",
+                "提示 - 演示模式",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
         }
 
         // ================================================================

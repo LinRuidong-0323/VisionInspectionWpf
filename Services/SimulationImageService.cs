@@ -18,6 +18,7 @@ namespace VisionInspection.Services
     {
         private readonly ILogService _logService;
         private CogImageFileTool _imageFileTool;
+        private bool _visionProAvailable;
         private System.Timers.Timer _playbackTimer;
         private List<string> _imageSequence;
         private int _sequenceIndex;
@@ -55,8 +56,19 @@ namespace VisionInspection.Services
         public SimulationImageService(ILogService logService)
         {
             _logService = logService;
-            _imageFileTool = new CogImageFileTool();
             _imageSequence = new List<string>();
+            
+            try
+            {
+                _imageFileTool = new CogImageFileTool();
+                _visionProAvailable = true;
+                _logService?.Info(LogCategory.CAMERA, "System", "VisionPro 图片加载引擎已启用");
+            }
+            catch (Exception ex)
+            {
+                _visionProAvailable = false;
+                _logService?.Warn(LogCategory.CAMERA, "System", "VisionPro 图片加载引擎不可用（可能缺少 License），已切换为基础模式: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -100,12 +112,23 @@ namespace VisionInspection.Services
 
             try
             {
-                _imageFileTool.Operator.Open(filePath, CogImageFileModeConstants.Read);
-                _imageFileTool.Run();
-                CurrentImage = _imageFileTool.OutputImage;
+                if (_visionProAvailable && _imageFileTool != null)
+                {
+                    _imageFileTool.Operator.Open(filePath, CogImageFileModeConstants.Read);
+                    _imageFileTool.Run();
+                    CurrentImage = _imageFileTool.OutputImage;
+                }
+                else
+                {
+                    // Fallback: Use System.Drawing
+                    using (var bitmap = new Bitmap(filePath))
+                    {
+                        CurrentImage = new CogImage24PlanarColor(bitmap);
+                    }
+                }
+                
                 CurrentFileName = Path.GetFileName(filePath);
                 _imageSequence.Clear();
-                // 不改变 SourceType —— 由调用方决定是单图还是序列
                 _logService?.Info(LogCategory.CAMERA, "System", $"已加载图片: {filePath}");
                 OnImageReady?.Invoke(CurrentImage);
                 return true;
